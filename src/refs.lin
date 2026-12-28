@@ -1,0 +1,152 @@
+//! Git reference resolution (`HEAD`, loose refs, `packed-refs`), `rev-parse`, and tree diffing.
+
+import std.fs
+
+fun TrimAsciiWs(s: String) -> String {
+	var a: I64 = 0
+	var b = s.Len()
+	for a < b && (s.ByteAt(a) == b' ' || s.ByteAt(a) == b'\t' || s.ByteAt(a) == b'\r' || s.ByteAt(a) == b'\n') {
+		a += 1
+	}
+	for b > a &&
+			(s.ByteAt(b - 1) == b' ' || s.ByteAt(b - 1) == b'\t' || s.ByteAt(b - 1) == b'\r' || s.ByteAt(b - 1) == b'\n') {
+		b -= 1
+	}
+	s.Slice(a, b)
+}
+
+/// Parses `.git/packed-refs` text into a `refName -> ObjectId` map.
+pub fun ParsePackedRefs(content: String) -> Map[String, ObjectId] {
+	let out: Map[String, ObjectId] = [:]
+	let n = content.Len()
+	var pos: I64 = 0
+	for pos < n {
+		var nl = pos
+		for nl < n && content.ByteAt(nl) != b'\n' {
+			nl += 1
+		}
+		let line = TrimAsciiWs(content.Slice(pos, nl))
+		pos = if nl < n { nl + 1 } else { n }
+		if line.Len() == 0 || line.ByteAt(0) == b'#' || line.ByteAt(0) == b'^' {
+			continue
+		}
+		if line.Len() >= 42 && line.ByteAt(40) == b' ' {
+			let oidRes = ObjectId.FromHex(line.Slice(0, 40))
+			match oidRes {
+				.Ok(oid) => {
+					let refName = line.Slice(41, line.Len())
+					match ValidateRefName(refName) {
+						.Ok(_) => out.Set(refName, oid)
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+	}
+	out
+}
+
+/// Resolves a symbolic or direct ref name (e.g. `"HEAD"`, `"refs/heads/main"`) in `gitDir`.
+pub fun ResolveRef(gitDir: String, refName: String, limits: GitLimits) -> ObjectId ! GitError {
+	var cur = refName
+	var depth: I64 = 0
+	for depth <= limits.maxRefDepth {
+		if cur != "HEAD" {
+			try ValidateRefName(cur)
+		}
+		let refPath = gitDir + "/" + cur
+		if fs.Exists(refPath) {
+			let txt = match fs.ReadText(refPath) {
+				.Ok(t) => TrimAsciiWs(t)
+				.Err(e) => return .Err(GitError.New(.Io, "read ref: " + e.ToString()))
+			}
+			if txt.StartsWith("ref: ") {
+				cur = TrimAsciiWs(txt.Slice(5, txt.Len()))
+				depth += 1
+				continue
+			}
+			return ObjectId.FromHex(txt)
+		}
+		// Fallback to packed-refs.
+		let packedPath = gitDir + "/packed-refs"
+		if fs.Exists(packedPath) {
+			let ptxt = match fs.ReadText(packedPath) {
+				.Ok(t) => t
+				.Err(_) => ""
+			}
+			let pmap = ParsePackedRefs(ptxt)
+			if let .Some(oid) = pmap.Get(cur) {
+				return .Ok(oid)
+			}
+		}
+		return .Err(GitError.New(.NotFound, "ref not found: " + cur))
+	}
+	.Err(GitError.New(.LimitExceeded, "symbolic ref depth exceeded"))
+}
+
+fun IsHexString(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		let ok = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Computes the deterministic difference between two flat `path -> ObjectId` tree maps.
+pub fun DiffTreeMaps(oldFiles: Map[String, ObjectId], newFiles: Map[String, ObjectId]) -> List[TreeDiffEntry] {
+	let out: List[TreeDiffEntry] = []
+	for path, oldOid in oldFiles {
+		match newFiles.Get(path) {
+			.Some(newOid) => {
+				if !oldOid.Eq(newOid) {
+					out.Push(TreeDiffEntry{
+						path: path
+						kind: .Modified
+						oldOid: .Some(oldOid)
+						newOid: .Some(newOid)
+					})
+				}
+			}
+			.None => {
+				out.Push(TreeDiffEntry{
+					path: path
+					kind: .Deleted
+					oldOid: .Some(oldOid)
+					newOid: .None
+				})
+			}
+		}
+	}
+	for path, newOid in newFiles {
+		if !oldFiles.Has(path) {
+			out.Push(TreeDiffEntry{
+				path: path
+				kind: .Added
+				oldOid: .None
+				newOid: .Some(newOid)
+			})
+		}
+	}
+	// Deterministic sort by path.
+	var i: I64 = 1
+	for i < out.Len() {
+		let cur = out[i]
+		var j = i - 1
+		for j >= 0 && out[j].path > cur.path {
+			out[j + 1] = out[j]
+			j -= 1
+		}
+		out[j + 1] = cur
+		i += 1
+	}
+	out
+}

@@ -1,0 +1,132 @@
+//! Strict path & ref-name validation defending against traversal, NUL, control bytes, and `.git` hijacking.
+
+@NoGC
+fun AsciiLower(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return b + 32u8
+	}
+	b
+}
+
+fun IsGitSegment(raw: Slice[U8], start: I64, end: I64) -> Bool {
+	let n = end - start
+	// Match ".git" case-insensitively and Git NTFS short-name alias "git~1".
+	if n == 4 {
+		return raw[start] == b'.' && AsciiLower(raw[start + 1]) == b'g' &&
+			AsciiLower(raw[start + 2]) == b'i' && AsciiLower(raw[start + 3]) == b't'
+	}
+	if n == 5 {
+		return AsciiLower(raw[start]) == b'g' && AsciiLower(raw[start + 1]) == b'i' &&
+			AsciiLower(raw[start + 2]) == b't' && raw[start + 3] == b'~' && raw[start + 4] == b'1'
+	}
+	false
+}
+
+/// Validates a repository-relative POSIX path (rejects absolute paths, `..`, `.`, empty segments,
+/// backslashes, NUL/control bytes, and any `.git` / `GIT~1` segment).
+pub fun ValidateRepoPath(path: String) -> Unit ! GitError {
+	let raw = path.Bytes()
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(GitError.New(.InvalidPath, "empty repository path"))
+	}
+	if raw[0] == b'/' {
+		return .Err(GitError.New(.InvalidPath, "absolute path rejected"))
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		let atEnd = i == n
+		if !atEnd {
+			let b = raw[i]
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+				return .Err(GitError.New(.InvalidPath, "path contains NUL or control byte"))
+			}
+			if b == b'\\' {
+				return .Err(GitError.New(.InvalidPath, "path contains backslash separator"))
+			}
+			if b == b':' {
+				return .Err(GitError.New(.InvalidPath, "path contains drive/stream colon"))
+			}
+		}
+		if atEnd || raw[i] == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				return .Err(GitError.New(.InvalidPath, "path contains empty segment or trailing slash"))
+			}
+			if segLen == 1 && raw[segStart] == b'.' {
+				return .Err(GitError.New(.InvalidPath, "path contains '.' segment"))
+			}
+			if segLen == 2 && raw[segStart] == b'.' && raw[segStart + 1] == b'.' {
+				return .Err(GitError.New(.InvalidPath, "path contains '..' traversal segment"))
+			}
+			if IsGitSegment(raw, segStart, i) {
+				return .Err(GitError.New(.InvalidPath, "path targets protected .git segment"))
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a single tree entry filename (no `/`, `\`, NUL, `.`, `..`, or `.git`).
+pub fun ValidateTreeEntryName(name: String) -> Unit ! GitError {
+	let raw = name.Bytes()
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(GitError.New(.InvalidPath, "empty tree entry name"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b == 0u8 || b == b'/' || b == b'\\' || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(GitError.New(.InvalidPath, "invalid character in tree entry name"))
+		}
+		i += 1
+	}
+	if (n == 1 && raw[0] == b'.') || (n == 2 && raw[0] == b'.' && raw[1] == b'.') {
+		return .Err(GitError.New(.InvalidPath, "dot segment in tree entry name"))
+	}
+	if IsGitSegment(raw, 0, n) {
+		return .Err(GitError.New(.InvalidPath, "protected .git tree entry name"))
+	}
+	.Ok(.())
+}
+
+/// Validates a Git reference name (e.g. `refs/heads/main`, `HEAD`) against traversal and forbidden chars.
+pub fun ValidateRefName(name: String) -> Unit ! GitError {
+	let raw = name.Bytes()
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(GitError.New(.InvalidRef, "empty ref name"))
+	}
+	if raw[0] == b'/' || raw[n - 1] == b'/' || raw[n - 1] == b'.' {
+		return .Err(GitError.New(.InvalidRef, "ref name cannot start/end with '/' or end with '.'"))
+	}
+	var prev: U8 = 0u8
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b <= 0x20u8 || b == 0x7Fu8 || b == b'\\' || b == b'~' || b == b'^' || b == b':' ||
+				b == b'?' || b == b'*' || b == b'[' {
+			return .Err(GitError.New(.InvalidRef, "ref name contains forbidden character"))
+		}
+		if prev == b'/' && b == b'/' {
+			return .Err(GitError.New(.InvalidRef, "ref name contains '//'"))
+		}
+		if prev == b'.' && b == b'.' {
+			return .Err(GitError.New(.InvalidRef, "ref name contains '..'"))
+		}
+		if prev == b'@' && b == b'{' {
+			return .Err(GitError.New(.InvalidRef, "ref name contains '@{'"))
+		}
+		prev = b
+		i += 1
+	}
+	if n >= 5 && raw[n - 5] == b'.' && raw[n - 4] == b'l' && raw[n - 3] == b'o' &&
+			raw[n - 2] == b'c' && raw[n - 1] == b'k' {
+		return .Err(GitError.New(.InvalidRef, "ref name cannot end with '.lock'"))
+	}
+	.Ok(.())
+}

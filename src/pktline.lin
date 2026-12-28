@@ -1,0 +1,219 @@
+//! Git Smart HTTP protocol `pkt-line` codec and upload-pack negotiation helpers.
+
+/// Parsed `pkt-line` frame from a Git Smart HTTP stream.
+pub enum PktLine {
+	/// `0000` flush packet.
+	Flush
+	/// `0001` delimiter packet (protocol v2).
+	Delim
+	/// `0002` response-end packet (protocol v2).
+	ResponseEnd
+	/// Regular data payload (length prefix stripped).
+	Data(List[U8])
+}
+
+const PKT_HEX: Slice[U8] = b"0123456789abcdef"
+
+fun PktHexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return (b - b'a') as I64 + 10
+	}
+	if b >= b'A' && b <= b'F' {
+		return (b - b'A') as I64 + 10
+	}
+	-1
+}
+
+/// Encodes a `PktLine` into wire bytes.
+pub fun EncodePktLine(pkt: PktLine, limits: GitLimits) -> List[U8] ! GitError {
+	match pkt {
+		.Flush => .Ok([b'0', b'0', b'0', b'0'])
+		.Delim => .Ok([b'0', b'0', b'0', b'1'])
+		.ResponseEnd => .Ok([b'0', b'0', b'0', b'2'])
+		.Data(payload) => {
+			if payload.Len() > limits.maxPktLineBytes - 4 {
+				return .Err(GitError.New(.LimitExceeded, "pkt-line payload exceeds maxPktLineBytes"))
+			}
+			let total = payload.Len() + 4
+			let out = List[U8].WithCapacity(total)
+			out.Push(PKT_HEX[(total >> 12) & 0x0F])
+			out.Push(PKT_HEX[(total >> 8) & 0x0F])
+			out.Push(PKT_HEX[(total >> 4) & 0x0F])
+			out.Push(PKT_HEX[total & 0x0F])
+			out.AppendSlice(payload.AsSlice())
+			.Ok(out)
+		}
+	}
+}
+
+/// Encodes a UTF-8 string as a `pkt-line` frame.
+pub fun EncodePktString(s: String, limits: GitLimits) -> List[U8] ! GitError {
+	let data = List[U8].WithCapacity(s.Len())
+	data.AppendSlice(s.Bytes())
+	EncodePktLine(.Data(data), limits)
+}
+
+/// Decodes a sequence of `pkt-line` frames from raw stream bytes.
+pub fun DecodePktLines(raw: Slice[U8], limits: GitLimits) -> List[PktLine] ! GitError {
+	let n = raw.Len()
+	let out: List[PktLine] = []
+	var pos: I64 = 0
+	for pos < n {
+		if out.Len() >= limits.maxPktLines {
+			return .Err(GitError.New(.LimitExceeded, "pkt-line count exceeds maxPktLines"))
+		}
+		if n - pos < 4 {
+			return .Err(GitError.New(.InvalidProtocol, "truncated pkt-line length header"))
+		}
+		let d0 = PktHexVal(raw[pos])
+		let d1 = PktHexVal(raw[pos + 1])
+		let d2 = PktHexVal(raw[pos + 2])
+		let d3 = PktHexVal(raw[pos + 3])
+		if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+			return .Err(GitError.New(.InvalidProtocol, "invalid hex digit in pkt-line header"))
+		}
+		let pktLen = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+		pos += 4
+		if pktLen == 0 {
+			out.Push(.Flush)
+			continue
+		}
+		if pktLen == 1 {
+			out.Push(.Delim)
+			continue
+		}
+		if pktLen == 2 {
+			out.Push(.ResponseEnd)
+			continue
+		}
+		if pktLen == 3 || pktLen > limits.maxPktLineBytes {
+			return .Err(GitError.New(.InvalidProtocol, "invalid pkt-line length"))
+		}
+		let bodyLen = pktLen - 4
+		if n - pos < bodyLen {
+			return .Err(GitError.New(.InvalidProtocol, "truncated pkt-line payload"))
+		}
+		let body = List[U8].WithCapacity(bodyLen)
+		if bodyLen > 0 {
+			body.AppendSlice(raw[pos..pos + bodyLen])
+		}
+		out.Push(.Data(body))
+		pos += bodyLen
+	}
+	.Ok(out)
+}
+
+/// Advertised reference returned by Smart HTTP `info/refs?service=git-upload-pack`.
+pub struct AdvertisedRef {
+	pub oid: ObjectId
+	pub name: String
+}
+
+/// Parsed Smart HTTP `git-upload-pack` ref advertisement.
+pub struct UploadPackAdvertisement {
+	pub refs: List[AdvertisedRef]
+	pub capabilities: List[String]
+}
+
+/// Parses an `info/refs?service=git-upload-pack` response body.
+pub fun ParseUploadPackRefs(raw: Slice[U8], limits: GitLimits) -> UploadPackAdvertisement ! GitError {
+	let pkts = try DecodePktLines(raw, limits)
+	let refs: List[AdvertisedRef] = []
+	let caps: List[String] = []
+	var sawHeader = false
+	var firstRef = true
+	var i: I64 = 0
+	for i < pkts.Len() {
+		match pkts[i] {
+			.Flush => {}
+			.Delim | .ResponseEnd => {}
+			.Data(bytes) => {
+				let line = String.FromBytes(bytes.AsSlice())
+				if !sawHeader && line.StartsWith("# service=") {
+					sawHeader = true
+					i += 1
+					continue
+				}
+				sawHeader = true
+				var trimmed = line
+				if trimmed.Len() > 0 && trimmed.ByteAt(trimmed.Len() - 1) == b'\n' {
+					trimmed = trimmed.Slice(0, trimmed.Len() - 1)
+				}
+				if trimmed.Len() < 42 || trimmed.ByteAt(40) != b' ' {
+					return .Err(GitError.New(.InvalidProtocol, "malformed ref advertisement line"))
+				}
+				let oid = try ObjectId.FromHex(trimmed.Slice(0, 40))
+				var rest = trimmed.Slice(41, trimmed.Len())
+				if firstRef {
+					firstRef = false
+					var nul: I64 = -1
+					var j: I64 = 0
+					for j < rest.Len() {
+						if rest.ByteAt(j) == 0u8 {
+							nul = j
+							break
+						}
+						j += 1
+					}
+					if nul >= 0 {
+						let capStr = rest.Slice(nul + 1, rest.Len())
+						rest = rest.Slice(0, nul)
+						var cs: I64 = 0
+						var cp: I64 = 0
+						for cp <= capStr.Len() {
+							if cp == capStr.Len() || capStr.ByteAt(cp) == b' ' {
+								if cp > cs {
+									caps.Push(capStr.Slice(cs, cp))
+								}
+								cs = cp + 1
+							}
+							cp += 1
+						}
+					}
+				}
+				try ValidateRefName(rest)
+				refs.Push(AdvertisedRef{ oid: oid; name: rest })
+			}
+		}
+		i += 1
+	}
+	.Ok(UploadPackAdvertisement{ refs: refs; capabilities: caps })
+}
+
+/// Builds a Smart HTTP `git-upload-pack` negotiation body (`want` + `have` + `done`).
+pub fun BuildUploadPackRequest(
+	wants: List[ObjectId],
+	haves: List[ObjectId],
+	caps: List[String],
+	limits: GitLimits,
+) -> List[U8] ! GitError {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < wants.Len() {
+		let sb = StringBuilder.WithCapacity(96)
+		sb.Append("want ")
+		sb.Append(wants[i].ToHex())
+		if i == 0 && caps.Len() > 0 {
+			var ci: I64 = 0
+			for ci < caps.Len() {
+				sb.AppendByte(b' ')
+				sb.Append(caps[ci])
+				ci += 1
+			}
+		}
+		sb.AppendByte(b'\n')
+		out.AppendSlice((try EncodePktString(sb.Build(), limits)).AsSlice())
+		i += 1
+	}
+	out.AppendSlice((try EncodePktLine(.Flush, limits)).AsSlice())
+	var hi: I64 = 0
+	for hi < haves.Len() {
+		out.AppendSlice((try EncodePktString("have " + haves[hi].ToHex() + "\n", limits)).AsSlice())
+		hi += 1
+	}
+	out.AppendSlice((try EncodePktString("done\n", limits)).AsSlice())
+	.Ok(out)
+}

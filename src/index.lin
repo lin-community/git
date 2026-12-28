@@ -1,0 +1,113 @@
+//! Git `.git/index` (DIRC v2/v3) parser with SHA-1 trailer verification.
+
+import core.bits
+import core.mem
+
+@NoGC
+fun ReadU32BeIdx(data: Slice[U8], off: I64) -> U32 {
+	// SAFETY: callers always verify `data.Len() - off >= 4`.
+	let raw = fixed (data) {
+		unsafe {
+			let p = data.AsPtr() as *U8
+			mem.ReadUnaligned[U32]((p + off) as *U32)
+		}
+	}
+	bits.SwapBytes32(raw)
+}
+
+@NoGC
+fun ReadU16BeIdx(data: Slice[U8], off: I64) -> U16 {
+	// SAFETY: callers always verify `data.Len() - off >= 2`.
+	let raw = fixed (data) {
+		unsafe {
+			let p = data.AsPtr() as *U8
+			mem.ReadUnaligned[U16]((p + off) as *U16)
+		}
+	}
+	bits.SwapBytes16(raw)
+}
+
+/// Parses a Git `.git/index` file (DIRC v2 or v3), verifying the trailing 20-byte SHA-1 checksum.
+pub fun ParseIndex(raw: Slice[U8], limits: GitLimits) -> List[IndexEntry] ! GitError {
+	let n = raw.Len()
+	if n < 32 {
+		return .Err(GitError.New(.InvalidIndex, "index shorter than 32 bytes"))
+	}
+	if raw[0] != b'D' || raw[1] != b'I' || raw[2] != b'R' || raw[3] != b'C' {
+		return .Err(GitError.New(.InvalidIndex, "invalid DIRC magic"))
+	}
+	let version = ReadU32BeIdx(raw, 4)
+	if version != 2u32 && version != 3u32 {
+		return .Err(GitError.New(.InvalidIndex, "unsupported index version (only v2/v3 supported)"))
+	}
+	let wantSum = try ObjectId.FromBytes(raw[n - 20..n])
+	let gotSum = ObjectId{ bytes: Sha1Sum(raw[0..n - 20]) }
+	if !gotSum.Eq(wantSum) {
+		return .Err(GitError.New(.Corrupt, "index SHA-1 trailer mismatch"))
+	}
+	let count = ReadU32BeIdx(raw, 8) as I64
+	if count > limits.maxIndexEntries {
+		return .Err(GitError.New(.LimitExceeded, "index entry count exceeds maxIndexEntries"))
+	}
+	let end = n - 20
+	var pos: I64 = 12
+	let entries = List[IndexEntry].WithCapacity(if count < 4096 { count } else { 4096 })
+
+	var i: I64 = 0
+	for i < count {
+		let entryStart = pos
+		if end - pos < 62 {
+			return .Err(GitError.New(.InvalidIndex, "truncated index entry fixed fields"))
+		}
+		let ctimeSec = ReadU32BeIdx(raw, pos)
+		let mtimeSec = ReadU32BeIdx(raw, pos + 8)
+		let mode = ReadU32BeIdx(raw, pos + 24)
+		let fileSize = ReadU32BeIdx(raw, pos + 36)
+		let oid = try ObjectId.FromBytes(raw[pos + 40..pos + 60])
+		let flags = ReadU16BeIdx(raw, pos + 60)
+		pos += 62
+		// DIRC v3 extended flag bit (0x4000) adds 2 extra flag bytes before the path.
+		if version == 3u32 && (flags & 0x4000u16) != 0u16 {
+			if end - pos < 2 {
+				return .Err(GitError.New(.InvalidIndex, "truncated DIRC v3 extended flags"))
+			}
+			pos += 2
+		}
+		let pathStart = pos
+		var nul: I64 = -1
+		for pos < end {
+			if raw[pos] == 0u8 {
+				nul = pos
+				break
+			}
+			pos += 1
+		}
+		if nul <= pathStart {
+			return .Err(GitError.New(.InvalidIndex, "malformed index entry path"))
+		}
+		let path = String.FromBytes(raw[pathStart..nul])
+		try ValidateRepoPath(path)
+		pos = nul + 1
+		// Index entries are padded with 1..8 NUL bytes to an 8-byte boundary (counting the NUL already consumed).
+		let entryLen = pos - entryStart
+		let rem = entryLen & 7
+		if rem != 0 {
+			let pad = 8 - rem
+			if end - pos < pad {
+				return .Err(GitError.New(.InvalidIndex, "truncated index entry padding"))
+			}
+			pos += pad
+		}
+		entries.Push(IndexEntry{
+			ctimeSec: ctimeSec
+			mtimeSec: mtimeSec
+			mode: mode
+			fileSize: fileSize
+			oid: oid
+			flags: flags
+			path: path
+		})
+		i += 1
+	}
+	.Ok(entries)
+}

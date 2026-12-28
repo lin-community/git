@@ -1,0 +1,608 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.process
+import std.testing
+import std.time
+
+fun BytesOf(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+@Test
+fun TestSha1Rfc3174Vectors(t: ^testing.Test) {
+	let e = ObjectId{ bytes: Sha1Sum(b"") }.ToHex()
+	t.Assert(e == "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty")
+
+	let abc = ObjectId{ bytes: Sha1Sum(b"abc") }.ToHex()
+	t.Assert(abc == "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc")
+
+	let longMsg = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+	let longHex = ObjectId{ bytes: Sha1Sum(longMsg) }.ToHex()
+	t.Assert(longHex == "84983e441c3bd26ebaae4aa1f95129e5e54670f1", "sha1 448-bit")
+
+	// Well-known empty Git blob SHA-1.
+	let emptyBlob = HashObjectBytes(.Blob, b"").ToHex()
+	t.Assert(emptyBlob == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391", "empty git blob oid")
+
+	// Git blob "what is up, doc?" -> bd9dbf5aae1a3862dd1526723246b20206e5fc37
+	let docBlob = HashObjectBytes(.Blob, b"what is up, doc?").ToHex()
+	t.Assert(docBlob == "bd9dbf5aae1a3862dd1526723246b20206e5fc37", "known git blob oid")
+	// With trailing newline -> 7108f7ecb345ee9d0084193f147cdad4d2998293
+	let docBlobNl = HashObjectBytes(.Blob, b"what is up, doc?\n").ToHex()
+	t.Assert(docBlobNl == "7108f7ecb345ee9d0084193f147cdad4d2998293", "known git blob nl oid")
+}
+
+@Test
+fun TestZlibRoundTripAndPrefix(t: ^testing.Test) {
+	let payload = b"hello zlib world! hello zlib world! 0123456789abcdef"
+	let z = ZlibCompress(payload)
+	let back = match ZlibDecompress(z.AsSlice(), 1024) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("decompress failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(String.FromBytes(back.AsSlice()) == String.FromBytes(payload), "zlib roundtrip")
+
+	// Concatenated trailing garbage should be handled cleanly by ZlibDecompressPrefix.
+	let two = List[U8].WithCapacity(z.Len() + 12)
+	two.AppendSlice(z.AsSlice())
+	two.AppendSlice(b"TRAILING1234")
+	let pref = match ZlibDecompressPrefix(two.AsSlice(), 0, 1024) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("prefix decompress failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(pref.consumed == z.Len(), "exact prefix consumed")
+	_ = t.AssertErr(ZlibDecompress(two.AsSlice(), 1024))
+	_ = t.AssertErr(ZlibDecompress(z.AsSlice(), 8))
+
+	// Corrupt Adler-32 trailer byte.
+	z[z.Len() - 1] = z[z.Len() - 1] ^ 0xFFu8
+	_ = t.AssertErr(ZlibDecompress(z.AsSlice(), 1024))
+}
+
+@Test
+fun TestPathAndRefSafetyDefenses(t: ^testing.Test) {
+	_ = t.AssertOk(ValidateRepoPath("src/main.lin"))
+	_ = t.AssertOk(ValidateRepoPath("a/b/c.txt"))
+	_ = t.AssertErr(ValidateRepoPath(""))
+	_ = t.AssertErr(ValidateRepoPath("/etc/passwd"))
+	_ = t.AssertErr(ValidateRepoPath("../secret"))
+	_ = t.AssertErr(ValidateRepoPath("a/../../b"))
+	_ = t.AssertErr(ValidateRepoPath(".git/config"))
+	_ = t.AssertErr(ValidateRepoPath("sub/.GIT/hooks/pre-commit"))
+	_ = t.AssertErr(ValidateRepoPath("GIT~1/config"))
+	_ = t.AssertErr(ValidateRepoPath("a\\b"))
+	_ = t.AssertErr(ValidateRepoPath("a\0b"))
+	_ = t.AssertErr(ValidateRepoPath("a//b"))
+
+	_ = t.AssertErr(ValidateTreeEntryName(".git"))
+	_ = t.AssertErr(ValidateTreeEntryName(".."))
+	_ = t.AssertErr(ValidateTreeEntryName("a/b"))
+
+	_ = t.AssertOk(ValidateRefName("refs/heads/main"))
+	_ = t.AssertErr(ValidateRefName("refs/heads/a..b"))
+	_ = t.AssertErr(ValidateRefName("refs/heads/main.lock"))
+	_ = t.AssertErr(ValidateRefName("refs/heads/@{0}"))
+}
+
+@Test
+fun TestPktLineSmartHttpProtocol(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+	let raw = List[U8].WithCapacity(256)
+	raw.AppendSlice((match EncodePktString("# service=git-upload-pack\n", lim) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}).AsSlice())
+	raw.AppendSlice(b"0000")
+	let oid1 = match ObjectId.FromHex("1111111111111111111111111111111111111111") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let oid2 = match ObjectId.FromHex("2222222222222222222222222222222222222222") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let firstLine = oid1.ToHex() + " HEAD\0multi_ack thin-pack side-band-64k\n"
+	raw.AppendSlice((match EncodePktString(firstLine, lim) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}).AsSlice())
+	raw.AppendSlice((match EncodePktString(oid2.ToHex() + " refs/heads/main\n", lim) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}).AsSlice())
+	raw.AppendSlice(b"0000")
+
+	let adv = match ParseUploadPackRefs(raw.AsSlice(), lim) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("parse upload pack refs: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(adv.refs.Len() == 2, "two refs advertised")
+	t.Assert(adv.refs[0].name == "HEAD", "first ref HEAD")
+	t.Assert(adv.refs[1].name == "refs/heads/main", "second ref main")
+	t.Assert(adv.capabilities.Len() == 3, "3 capabilities")
+
+	let req = match BuildUploadPackRequest([oid2], [oid1], ["side-band-64k"], lim) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let reqPkts = match DecodePktLines(req.AsSlice(), lim) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(reqPkts.Len() == 4, "want + flush + have + done")
+
+	// Truncated / malformed pkt-line rejections.
+	_ = t.AssertErr(DecodePktLines(b"001", lim))
+	_ = t.AssertErr(DecodePktLines(b"zzzz", lim))
+	_ = t.AssertErr(DecodePktLines(b"0003", lim))
+	_ = t.AssertErr(DecodePktLines(b"0010abc", lim))
+}
+
+@Test
+fun TestPackV2EncodeDecodeAndAdversarial(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+	let b1 = BytesOf("alpha content 0123456789")
+	let b2 = BytesOf("beta content repeated repeated repeated!")
+	let enc = EncodePackV2([PackWriteItem{ objType: .Blob; data: b1 }, PackWriteItem{ objType: .Blob; data: b2 }])
+	let count = match ValidatePackFile(enc.packBytes.AsSlice()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("validate pack: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(count == 2, "2 objects in pack")
+	let idx = match PackIndex.Parse(enc.idxBytes.AsSlice(), lim) {
+		.Ok(i) => i
+		.Err(e) => {
+			t.Fail("parse idx: " + e.ToString())
+			return
+		}
+	}
+	let oid1 = HashObjectBytes(.Blob, b1.AsSlice())
+	let off1 = match idx.FindOffset(oid1) {
+		.Some(o) => o
+		.None => {
+			t.Fail("missing oid1 in idx")
+			return
+		}
+	}
+	let obj1 = match ReadPackObjectAt(enc.packBytes.AsSlice(), idx, off1, lim, 0) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("read packed obj1: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(String.FromBytes(obj1.data.AsSlice()) == "alpha content 0123456789", "packed obj1 content")
+
+	// Missing OID returns .None.
+	t.Assert(idx.FindOffset(ObjectId.Zero()) == .None, "zero oid absent")
+
+	// Truncation & corruption rejections.
+	_ = t.AssertErr(PackIndex.Parse(b"", lim))
+	_ = t.AssertErr(PackIndex.Parse(b"bad", lim))
+	_ = t.AssertErr(ValidatePackFile(b"PACK\0\0\0\x02"))
+	_ = t.AssertErr(ParseIndex(b"DIRC\0\0\0\x02", lim))
+	_ = t.AssertErr(ApplyDelta(b"abc", b"\x04\x03", 1024))
+	_ = t.AssertErr(ApplyDelta(b"abc", b"\x03\x99\x01", 10))
+}
+
+fun RunGit(cwd: String, args: List[String]) -> process.Output ! String {
+	var cmd = process.Command.New("git")
+	cmd.Arg("-C")
+	cmd.Arg(cwd)
+	var i: I64 = 0
+	for i < args.Len() {
+		cmd.Arg(args[i])
+		i += 1
+	}
+	match cmd.Output() {
+		.Ok(out) => {
+			if out.status != 0 {
+				return .Err("git exit " + out.status.ToString() + ": " + out.stderr)
+			}
+			.Ok(out)
+		}
+		.Err(e) => .Err("spawn git: " + e.ToString())
+	}
+}
+
+@Test
+fun TestRealGitCliInteropAndFsck(t: ^testing.Test) {
+	// 1. Create a real Git repo, make 2 commits with similar large content, and run `git gc --aggressive`
+	// so Git writes real Packfile v2 with OFS_DELTA, `.idx` v2, and `.git/index`.
+	let root = t.TempDir() + "/git-interop-" + time.NowNanos().ToString()
+	let dirA = root + "/repo_a"
+	match fs.EnsureDir(dirA + "/src") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("mkdir dirA: " + e.ToString())
+			return
+		}
+	}
+	match RunGit(dirA, ["init", "-b", "main"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	_ = RunGit(dirA, ["config", "user.name", "Lin Test"])
+	_ = RunGit(dirA, ["config", "user.email", "test@lin-lang.org"])
+
+	let sb = StringBuilder.WithCapacity(4096)
+	var li: I64 = 0
+	for li < 80 {
+		sb.Append("line ")
+		sb.AppendI64(li)
+		sb.Append(": shared payload for OFS_DELTA compression check!\n")
+		li += 1
+	}
+	let v1 = sb.Build()
+	_ = fs.WriteText(dirA + "/src/data.txt", v1)
+	_ = fs.WriteText(dirA + "/README.md", "hello real git v1\n")
+	_ = RunGit(dirA, ["add", "."])
+	match RunGit(dirA, ["commit", "-m", "c1"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let v2 = v1 + "line 80: appended change in commit 2!\n"
+	_ = fs.WriteText(dirA + "/src/data.txt", v2)
+	_ = fs.WriteText(dirA + "/added.txt", "new file\n")
+	_ = RunGit(dirA, ["add", "."])
+	match RunGit(dirA, ["commit", "-m", "c2"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let wantHead = match RunGit(dirA, ["rev-parse", "HEAD"]) {
+		.Ok(o) => o.stdout.Trim()
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	let wantPrev = match RunGit(dirA, ["rev-parse", "HEAD~1"]) {
+		.Ok(o) => o.stdout.Trim()
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+	match RunGit(dirA, ["gc", "--aggressive", "--prune=now"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e)
+			return
+		}
+	}
+
+	let repo = match Repo.Open(dirA) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Repo.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let gotHead = match repo.RevParse("HEAD") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("RevParse HEAD: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(gotHead.ToHex() == wantHead, "HEAD matches real git")
+
+	let gotPrev = match repo.RevParse("HEAD~1") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("RevParse HEAD~1: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(gotPrev.ToHex() == wantPrev, "HEAD~1 matches real git")
+
+	// Short SHA resolution inside packfile.
+	let gotShort = match repo.RevParse(wantHead.Slice(0, 7)) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("RevParse short sha: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(gotShort.ToHex() == wantHead, "short SHA resolves from pack")
+
+	// DiffCommits across packed commits (incl. OFS_DELTA blobs!).
+	let diffs = match repo.DiffCommits(gotPrev, gotHead) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("DiffCommits: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(diffs.Len() == 2, "added.txt + src/data.txt changed")
+	t.Assert(diffs[0].path == "added.txt", "added file path")
+	t.Assert(diffs[1].path == "src/data.txt", "modified file path")
+	if let .Some(newDataOid) = diffs[1].newOid {
+		let blob = match repo.ReadObject(newDataOid) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("ReadObject packed delta blob: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(String.FromBytes(blob.data.AsSlice()) == v2, "packed OFS_DELTA blob matches v2")
+	} else {
+		t.Fail("missing newOid for src/data.txt")
+	}
+
+	// Parse real .git/index (DIRC v2/v3).
+	let idxEntries = match repo.ReadIndex() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("ReadIndex: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(idxEntries.Len() == 3, "index has 3 entries")
+	t.Assert(idxEntries[0].path == "README.md", "index entry 0")
+	t.Assert(idxEntries[1].path == "added.txt", "index entry 1")
+	t.Assert(idxEntries[2].path == "src/data.txt", "index entry 2")
+
+	// 2. Write a brand-new repo purely with our library and verify `git fsck --full --strict` passes!
+	let dirB = root + "/repo_b"
+	let wrepo = match Repo.Init(dirB, "main") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Repo.Init: " + e.ToString())
+			return
+		}
+	}
+	let blobOid = match wrepo.WriteBlob(b"pure-lin git object\n") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("WriteBlob: " + e.ToString())
+			return
+		}
+	}
+	let treeOid = match wrepo.WriteTree([TreeEntry{ mode: "100644"; name: "hello.txt"; oid: blobOid }]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("WriteTree: " + e.ToString())
+			return
+		}
+	}
+	let commitOid = match wrepo.WriteCommit(CommitObj{
+		tree: treeOid
+		parents: []
+		author: "Lin Author <author@lin-lang.org> 1700000000 +0000"
+		committer: "Lin Author <author@lin-lang.org> 1700000000 +0000"
+		message: "initial commit from pure lin\n"
+	}) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("WriteCommit: " + e.ToString())
+			return
+		}
+	}
+	match wrepo.UpdateRef("refs/heads/main", commitOid) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("UpdateRef: " + e.ToString())
+			return
+		}
+	}
+	// Also write a valid Packfile v2 + .idx v2 into objects/pack/.
+	match wrepo.WritePack([
+		PackWriteItem{ objType: .Blob; data: BytesOf("packed by pure lin\n") },
+		PackWriteItem{ objType: .Blob; data: BytesOf("second packed blob\n") },
+	]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("WritePack: " + e.ToString())
+			return
+		}
+	}
+	match RunGit(dirB, ["fsck", "--full", "--strict"]) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("git fsck --full --strict failed on our repo: " + e)
+			return
+		}
+	}
+	let catOut = match RunGit(dirB, ["cat-file", "-p", "main:hello.txt"]) {
+		.Ok(o) => o.stdout
+		.Err(e) => {
+			t.Fail("git cat-file failed: " + e)
+			return
+		}
+	}
+	t.Assert(catOut == "pure-lin git object\n", "real git reads our object verbatim")
+}
+
+@Test
+fun TestRefDeltaDepthAndTagAndTreeRoundTrip(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+	// 1. Tag parse & missing header rejection.
+	let targetOid = HashObjectBytes(.Commit, b"dummy")
+	let tagRaw = "object " + targetOid.ToHex() + """
+
+		type commit
+		tag v1.0.0
+		tagger Lin <a@b.c> 1700000000 +0000
+
+		release 1.0
+
+		"""
+	let tag = match ParseTag(tagRaw.Bytes()) {
+		.Ok(tg) => tg
+		.Err(e) => {
+			t.Fail("ParseTag failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(tag.object.Eq(targetOid), "tag object oid")
+	t.Assert(tag.objType == .Commit, "tag target type")
+	t.Assert(tag.tagName == "v1.0.0", "tag name")
+	t.Assert(tag.message == "release 1.0\n", "tag message")
+	_ = t.AssertErr(ParseTag(b"type commit\ntag bad\n\nno object"))
+
+	// 2. Tree canonical sort & roundtrip & .git rejection.
+	let bOid = HashObjectBytes(.Blob, b"x")
+	let tOid = HashObjectBytes(.Tree, b"y")
+	let encTree = match EncodeTree([
+		TreeEntry{ mode: "100644"; name: "z.txt"; oid: bOid },
+		TreeEntry{ mode: "40000"; name: "a"; oid: tOid },
+		TreeEntry{ mode: "100644"; name: "a-file"; oid: bOid },
+	]) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeTree failed: " + e.ToString())
+			return
+		}
+	}
+	let parsedTree = match ParseTree(encTree.AsSlice(), lim) {
+		.Ok(tr) => tr
+		.Err(e) => {
+			t.Fail("ParseTree failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(parsedTree.Len() == 3, "3 tree entries")
+	// Git canonical tree order: "a-file" ('-') < "a/" ('/') < "z.txt"
+	t.Assert(parsedTree[0].name == "a-file", "tree sort 0")
+	t.Assert(parsedTree[1].name == "a", "tree sort 1")
+	t.Assert(parsedTree[2].name == "z.txt", "tree sort 2")
+	_ = t.AssertErr(EncodeTree([TreeEntry{ mode: "100644"; name: ".git"; oid: bOid }]))
+
+	// 3. Loose object SHA-1 mismatch rejection.
+	let loosePair = EncodeLooseObject(.Blob, b"integrity")
+	let wrongOid = HashObjectBytes(.Blob, b"tampered")
+	_ = t.AssertErr(DecodeLooseObject(loosePair.1.AsSlice(), .Some(wrongOid), lim))
+
+	// 4. Synthetic Packfile v2 with REF_DELTA entry + matching .idx v2.
+	let baseBytes = BytesOf("base-payload-12345")
+	let baseOid = HashObjectBytes(.Blob, baseBytes.AsSlice())
+	// Delta: src=18, dst=20, copy 18B from 0 (0x90, 0x12), insert "!\n" (0x02, '!', '\n').
+	let deltaBytes: List[U8] = [0x12u8, 0x14u8, 0x90u8, 0x12u8, 0x02u8, b'!', b'\n']
+	let targetBytes = BytesOf("base-payload-12345!\n")
+	let targetRefOid = HashObjectBytes(.Blob, targetBytes.AsSlice())
+
+	let pack = List[U8].WithCapacity(128)
+	pack.AppendSlice(b"PACK")
+	PushU32BePack(pack, 2u32)
+	PushU32BePack(pack, 2u32)
+	let offBase = pack.Len()
+	WritePackHeaderVar(pack, PACK_OBJ_BLOB, baseBytes.Len())
+	pack.AppendSlice(ZlibCompress(baseBytes.AsSlice()).AsSlice())
+	let offDelta = pack.Len()
+	WritePackHeaderVar(pack, PACK_OBJ_REF_DELTA, deltaBytes.Len())
+	let baseRawBytes = baseOid.bytes
+	pack.AppendSlice(baseRawBytes.AsSlice())
+	pack.AppendSlice(ZlibCompress(deltaBytes.AsSlice()).AsSlice())
+	let pSum = Sha1Sum(pack.AsSlice())
+	pack.AppendSlice(pSum.AsSlice())
+
+	// Build minimal 2-entry .idx v2 sorted by OID.
+	let firstIsBase = baseOid.Compare(targetRefOid) < 0
+	let oid0 = if firstIsBase { baseOid } else { targetRefOid }
+	let oid1 = if firstIsBase { targetRefOid } else { baseOid }
+	let off0 = if firstIsBase { offBase } else { offDelta }
+	let off1 = if firstIsBase { offDelta } else { offBase }
+	let idxBuf = List[U8].WithCapacity(1200)
+	idxBuf.Push(0xFFu8)
+	idxBuf.Push(b't')
+	idxBuf.Push(b'O')
+	idxBuf.Push(b'c')
+	PushU32BePack(idxBuf, 2u32)
+	var fi: I64 = 0
+	for fi < 256 {
+		var cnt: U32 = 0u32
+		if oid0.bytes[0] as I64 <= fi {
+			cnt += 1u32
+		}
+		if oid1.bytes[0] as I64 <= fi {
+			cnt += 1u32
+		}
+		PushU32BePack(idxBuf, cnt)
+		fi += 1
+	}
+	let o0b = oid0.bytes
+	let o1b = oid1.bytes
+	idxBuf.AppendSlice(o0b.AsSlice())
+	idxBuf.AppendSlice(o1b.AsSlice())
+	PushU32BePack(idxBuf, 0u32)
+	PushU32BePack(idxBuf, 0u32)
+	PushU32BePack(idxBuf, off0 as U32)
+	PushU32BePack(idxBuf, off1 as U32)
+	idxBuf.AppendSlice(pSum.AsSlice())
+	let iSum = Sha1Sum(idxBuf.AsSlice())
+	idxBuf.AppendSlice(iSum.AsSlice())
+
+	let parsedIdx = match PackIndex.Parse(idxBuf.AsSlice(), lim) {
+		.Ok(pi) => pi
+		.Err(e) => {
+			t.Fail("parse synthetic ref_delta idx: " + e.ToString())
+			return
+		}
+	}
+	let recObj = match ReadPackObjectAt(pack.AsSlice(), parsedIdx, offDelta, lim, 0) {
+		.Ok(ro) => ro
+		.Err(e) => {
+			t.Fail("REF_DELTA reconstruct failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(String.FromBytes(recObj.data.AsSlice()) == "base-payload-12345!\n", "REF_DELTA payload match")
+
+	// Depth limit enforcement rejects delta chain when maxDeltaDepth = 0.
+	let tightLim = GitLimits{
+		maxObjectBytes: lim.maxObjectBytes
+		maxDeltaDepth: 0
+		maxPackObjects: lim.maxPackObjects
+		maxIndexEntries: lim.maxIndexEntries
+		maxRefDepth: lim.maxRefDepth
+		maxPktLineBytes: lim.maxPktLineBytes
+		maxPktLines: lim.maxPktLines
+	}
+	_ = t.AssertErr(ReadPackObjectAt(pack.AsSlice(), parsedIdx, offDelta, tightLim, 0))
+}

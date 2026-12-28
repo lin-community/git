@@ -1,0 +1,377 @@
+//! High-level Git `Repo` supporting loose objects, Packfile v2 + `.idx` v2, index, refs, rev-parse, and diff.
+
+import std.fs
+import std.strings
+
+struct LoadedPack {
+	idx: PackIndex
+	packBytes: List[U8]
+}
+
+/// Handle to an opened or initialized Git repository.
+pub struct Repo {
+	pub workDir: String
+	pub gitDir: String
+	pub limits: GitLimits
+	packs: List[LoadedPack]
+}
+
+def Repo {
+	/// Initializes a minimal valid Git repository layout compatible with `git fsck --full`.
+	pub fun Init(workDir: String, defaultBranch: String) -> Repo ! GitError {
+		let branch = if defaultBranch.Len() > 0 {
+			defaultBranch
+		} else {
+			"main"
+		}
+		let fullRef = "refs/heads/" + branch
+		try ValidateRefName(fullRef)
+		let gitDir = workDir + "/.git"
+		match fs.EnsureDir(gitDir + "/objects/pack") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir objects/pack: " + e.ToString()))
+		}
+		match fs.EnsureDir(gitDir + "/objects/info") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir objects/info: " + e.ToString()))
+		}
+		match fs.EnsureDir(gitDir + "/refs/heads") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir refs/heads: " + e.ToString()))
+		}
+		match fs.EnsureDir(gitDir + "/refs/tags") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir refs/tags: " + e.ToString()))
+		}
+		match fs.WriteText(gitDir + "/HEAD", "ref: " + fullRef + "\n") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write HEAD: " + e.ToString()))
+		}
+		let cfg = """
+			[core]
+				repositoryformatversion = 0
+				filemode = true
+				bare = false
+
+			"""
+		match fs.WriteText(gitDir + "/config", cfg) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write config: " + e.ToString()))
+		}
+		.Ok(Repo{
+			workDir: workDir
+			gitDir: gitDir
+			limits: GitLimits.Default()
+			packs: []
+		})
+	}
+
+	/// Opens an existing Git repository, eagerly loading all `.idx` v2 / `.pack` v2 pairs.
+	pub fun Open(workDir: String) -> Repo ! GitError {
+		let gitDir = workDir + "/.git"
+		if !fs.Exists(gitDir + "/HEAD") {
+			return .Err(GitError.New(.NotFound, "not a git repository (missing .git/HEAD)"))
+		}
+		let limits = GitLimits.Default()
+		let packs: List[LoadedPack] = []
+		let packDir = gitDir + "/objects/pack"
+		if fs.Exists(packDir) {
+			match fs.ListEntries(packDir) {
+				.Ok(entries) => {
+					var i: I64 = 0
+					for i < entries.Len() {
+						let name = entries[i]
+						if name.EndsWith(".idx") {
+							let stem = name.Slice(0, name.Len() - 4)
+							let idxPath = packDir + "/" + name
+							let packPath = packDir + "/" + stem + ".pack"
+							if fs.Exists(packPath) {
+								let idxRaw = match fs.ReadBytes(idxPath) {
+									.Ok(b) => b
+									.Err(e) => return .Err(GitError.New(.Io, "read idx: " + e.ToString()))
+								}
+								let packRaw = match fs.ReadBytes(packPath) {
+									.Ok(b) => b
+									.Err(e) => return .Err(GitError.New(.Io, "read pack: " + e.ToString()))
+								}
+								let idx = try PackIndex.Parse(idxRaw.AsSlice(), limits)
+								_ = try ValidatePackFile(packRaw.AsSlice())
+								packs.Push(LoadedPack{ idx: idx; packBytes: packRaw })
+							}
+						}
+						i += 1
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+		.Ok(Repo{
+			workDir: workDir
+			gitDir: gitDir
+			limits: limits
+			packs: packs
+		})
+	}
+
+	/// Reads any object by `oid` from loose storage or loaded Packfile v2 packs (verifying SHA-1).
+	pub fun ReadObject(self, oid: ObjectId) -> RawObject ! GitError {
+		let loosePath = LooseObjectPath(self.gitDir, oid)
+		if fs.Exists(loosePath) {
+			return ReadLooseObject(self.gitDir, oid, self.limits)
+		}
+		var i: I64 = 0
+		for i < self.packs.Len() {
+			let lp = self.packs[i]
+			if let .Some(off) = lp.idx.FindOffset(oid) {
+				let obj = try ReadPackObjectAt(lp.packBytes.AsSlice(), lp.idx, off, self.limits, 0)
+				let gotOid = HashObjectBytes(obj.objType, obj.data.AsSlice())
+				if !gotOid.Eq(oid) {
+					return .Err(GitError.New(.Corrupt, "packed object SHA-1 mismatch"))
+				}
+				return .Ok(obj)
+			}
+			i += 1
+		}
+		.Err(GitError.New(.NotFound, "object not found: " + oid.ToHex()))
+	}
+
+	/// Writes a loose blob and returns its SHA-1 `ObjectId`.
+	pub fun WriteBlob(self, data: Slice[U8]) -> ObjectId ! GitError {
+		WriteLooseObject(self.gitDir, .Blob, data)
+	}
+
+	/// Writes a loose tree in canonical Git sort order and returns its `ObjectId`.
+	pub fun WriteTree(self, entries: List[TreeEntry]) -> ObjectId ! GitError {
+		let encoded = try EncodeTree(entries)
+		WriteLooseObject(self.gitDir, .Tree, encoded.AsSlice())
+	}
+
+	/// Writes a loose commit and returns its `ObjectId`.
+	pub fun WriteCommit(self, commit: CommitObj) -> ObjectId ! GitError {
+		let encoded = EncodeCommit(commit)
+		WriteLooseObject(self.gitDir, .Commit, encoded.AsSlice())
+	}
+
+	/// Updates a reference (e.g. `"refs/heads/main"`) to point to `oid`.
+	pub fun UpdateRef(self, refName: String, oid: ObjectId) -> Unit ! GitError {
+		try ValidateRefName(refName)
+		let fullPath = self.gitDir + "/" + refName
+		// Ensure parent dir exists.
+		var lastSlash: I64 = -1
+		var i: I64 = 0
+		for i < fullPath.Len() {
+			if fullPath.ByteAt(i) == b'/' {
+				lastSlash = i
+			}
+			i += 1
+		}
+		if lastSlash > 0 {
+			match fs.EnsureDir(fullPath.Slice(0, lastSlash)) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(GitError.New(.Io, "mkdir ref parent: " + e.ToString()))
+			}
+		}
+		match fs.WriteText(fullPath, oid.ToHex() + "\n") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write ref: " + e.ToString()))
+		}
+		.Ok(.())
+	}
+
+	/// Parses and reads `.git/index` entries (DIRC v2/v3).
+	pub fun ReadIndex(self) -> List[IndexEntry] ! GitError {
+		let p = self.gitDir + "/index"
+		let raw = match fs.ReadBytes(p) {
+			.Ok(b) => b
+			.Err(_) => return .Err(GitError.New(.NotFound, "index not found"))
+		}
+		ParseIndex(raw.AsSlice(), self.limits)
+	}
+
+	/// Resolves a revision expression (`HEAD`, `HEAD~N`, `HEAD^`, branch/tag, full or short SHA-1 prefix).
+	pub fun RevParse(self, expr: String) -> ObjectId ! GitError {
+		// Split trailing ~N / ^ ancestry steps.
+		var baseEnd = expr.Len()
+		var stepsBack: I64 = 0
+		var cut: I64 = -1
+		var i: I64 = 0
+		for i < expr.Len() {
+			let b = expr.ByteAt(i)
+			if b == b'~' || b == b'^' {
+				cut = i
+				break
+			}
+			i += 1
+		}
+		if cut >= 0 {
+			baseEnd = cut
+			var pos = cut
+			for pos < expr.Len() {
+				let op = expr.ByteAt(pos)
+				pos += 1
+				if op == b'^' {
+					stepsBack += 1
+				} else if op == b'~' {
+					var num: I64 = 0
+					var hasDigit = false
+					for pos < expr.Len() && expr.ByteAt(pos) >= b'0' && expr.ByteAt(pos) <= b'9' {
+						hasDigit = true
+						num = num * 10 + (expr.ByteAt(pos) - b'0') as I64
+						pos += 1
+					}
+					stepsBack += if hasDigit { num } else { 1 }
+				} else {
+					return .Err(GitError.New(.InvalidRef, "unsupported rev-parse suffix"))
+				}
+			}
+		}
+		let base = expr.Slice(0, baseEnd)
+		var curOid = if base == "HEAD" {
+			try ResolveRef(self.gitDir, "HEAD", self.limits)
+		} else if base.Len() == 40 && IsHexString(base) {
+			try ObjectId.FromHex(base)
+		} else if base.Len() >= 4 && base.Len() < 40 && IsHexString(base) {
+			try self.ResolveShortOid(base)
+		} else if base.StartsWith("refs/") {
+			try ResolveRef(self.gitDir, base, self.limits)
+		} else {
+			match ResolveRef(self.gitDir, "refs/heads/" + base, self.limits) {
+				.Ok(o) => o
+				.Err(_) => try ResolveRef(self.gitDir, "refs/tags/" + base, self.limits)
+			}
+		}
+		var step: I64 = 0
+		for step < stepsBack {
+			let raw = try self.ReadObject(curOid)
+			if raw.objType != .Commit {
+				return .Err(GitError.New(.InvalidObject, "rev-parse ancestry target is not a commit"))
+			}
+			let c = try ParseCommit(raw.data.AsSlice())
+			if c.parents.Len() == 0 {
+				return .Err(GitError.New(.NotFound, "commit has no parent"))
+			}
+			curOid = c.parents[0]
+			step += 1
+		}
+		.Ok(curOid)
+	}
+
+	fun ResolveShortOid(self, prefix: String) -> ObjectId ! GitError {
+		let lowerPrefix = prefix.ToAsciiLower()
+		var found: ?ObjectId = .None
+		// Search loose objects under .git/objects/<2-hex>.
+		let dir = self.gitDir + "/objects/" + lowerPrefix.Slice(0, 2)
+		if fs.Exists(dir) {
+			match fs.ListEntries(dir) {
+				.Ok(entries) => {
+					let rest = lowerPrefix.Slice(2, lowerPrefix.Len())
+					var i: I64 = 0
+					for i < entries.Len() {
+						let name = entries[i]
+						if name.Len() == 38 && name.StartsWith(rest) {
+							let oid = try ObjectId.FromHex(lowerPrefix.Slice(0, 2) + name)
+							if let .Some(prev) = found {
+								if !prev.Eq(oid) {
+									return .Err(GitError.New(.InvalidRef, "ambiguous short object id"))
+								}
+							}
+							found = .Some(oid)
+						}
+						i += 1
+					}
+				}
+				.Err(_) => {}
+			}
+		}
+		// Search loaded packs.
+		var pi: I64 = 0
+		for pi < self.packs.Len() {
+			let idx = self.packs[pi].idx
+			var oi: I64 = 0
+			for oi < idx.count {
+				let hex = idx.oids[oi].ToHex()
+				if hex.StartsWith(lowerPrefix) {
+					if let .Some(prev) = found {
+						if !prev.Eq(idx.oids[oi]) {
+							return .Err(GitError.New(.InvalidRef, "ambiguous short object id"))
+						}
+					}
+					found = .Some(idx.oids[oi])
+				}
+				oi += 1
+			}
+			pi += 1
+		}
+		match found {
+			.Some(o) => .Ok(o)
+			.None => .Err(GitError.New(.NotFound, "short object id not found: " + prefix))
+		}
+	}
+
+	/// Flattens a tree object recursively into `relPath -> ObjectId`.
+	pub fun FlattenTree(
+		self,
+		treeOid: ObjectId,
+		prefix: String,
+		var out: Map[String, ObjectId],
+		depth: I64,
+	) -> Unit ! GitError {
+		if depth > 64 {
+			return .Err(GitError.New(.LimitExceeded, "tree recursion depth exceeded"))
+		}
+		let raw = try self.ReadObject(treeOid)
+		if raw.objType != .Tree {
+			return .Err(GitError.New(.InvalidObject, "expected tree object"))
+		}
+		let entries = try ParseTree(raw.data.AsSlice(), self.limits)
+		var i: I64 = 0
+		for i < entries.Len() {
+			let e = entries[i]
+			let full = if prefix.Len() == 0 {
+				e.name
+			} else {
+				prefix + "/" + e.name
+			}
+			if e.mode == "40000" || e.mode == "040000" {
+				try self.FlattenTree(e.oid, full, var out, depth + 1)
+			} else {
+				out.Set(full, e.oid)
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Computes the file-level diff between two commit OIDs.
+	pub fun DiffCommits(self, oldCommitOid: ObjectId, newCommitOid: ObjectId) -> List[TreeDiffEntry] ! GitError {
+		let oldRaw = try self.ReadObject(oldCommitOid)
+		let newRaw = try self.ReadObject(newCommitOid)
+		let oldCommit = try ParseCommit(oldRaw.data.AsSlice())
+		let newCommit = try ParseCommit(newRaw.data.AsSlice())
+		var oldMap: Map[String, ObjectId] = [:]
+		var newMap: Map[String, ObjectId] = [:]
+		try self.FlattenTree(oldCommit.tree, "", var oldMap, 0)
+		try self.FlattenTree(newCommit.tree, "", var newMap, 0)
+		.Ok(DiffTreeMaps(oldMap, newMap))
+	}
+
+	/// Writes a Packfile v2 + `.idx` v2 pair into `.git/objects/pack/`.
+	pub fun WritePack(self, items: List[PackWriteItem]) -> EncodedPack ! GitError {
+		let enc = EncodePackV2(items)
+		let hex = enc.packChecksum.ToHex()
+		let base = self.gitDir + "/objects/pack/pack-" + hex
+		match fs.EnsureDir(self.gitDir + "/objects/pack") {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir objects/pack: " + e.ToString()))
+		}
+		match fs.WriteBytes(base + ".pack", enc.packBytes.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write pack: " + e.ToString()))
+		}
+		match fs.WriteBytes(base + ".idx", enc.idxBytes.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write idx: " + e.ToString()))
+		}
+		.Ok(enc)
+	}
+}

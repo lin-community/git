@@ -1,0 +1,554 @@
+//! Git Packfile v2 (`.pack`) and index v2 (`.idx`) codec with `OFS_DELTA` / `REF_DELTA` support.
+
+import core.bits
+import core.mem
+import std.hash
+
+const PACK_OBJ_COMMIT: I64 = 1
+const PACK_OBJ_TREE: I64 = 2
+const PACK_OBJ_BLOB: I64 = 3
+const PACK_OBJ_TAG: I64 = 4
+const PACK_OBJ_OFS_DELTA: I64 = 6
+const PACK_OBJ_REF_DELTA: I64 = 7
+
+@NoGC
+fun ReadU32BePack(data: Slice[U8], off: I64) -> U32 {
+	// SAFETY: callers always check `data.Len() - off >= 4`.
+	let raw = fixed (data) {
+		unsafe {
+			let p = data.AsPtr() as *U8
+			mem.ReadUnaligned[U32]((p + off) as *U32)
+		}
+	}
+	bits.SwapBytes32(raw)
+}
+
+@NoGC
+fun ReadU64BePack(data: Slice[U8], off: I64) -> U64 {
+	// SAFETY: callers always check `data.Len() - off >= 8`.
+	let raw = fixed (data) {
+		unsafe {
+			let p = data.AsPtr() as *U8
+			mem.ReadUnaligned[U64]((p + off) as *U64)
+		}
+	}
+	bits.SwapBytes64(raw)
+}
+
+fun PushU32BePack(out: List[U8], v: U32) {
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun PushU64BePack(out: List[U8], v: U64) {
+	PushU32BePack(out, ((v >> 32u64) & 0xFFFFFFFFu64) as U32)
+	PushU32BePack(out, (v & 0xFFFFFFFFu64) as U32)
+}
+
+/// Parsed Git `.idx` v2 file with O(log N) fanout-guided binary search.
+pub struct PackIndex {
+	pub fanout: Array[I64, 256]
+	pub count: I64
+	pub oids: List[ObjectId]
+	pub crcs: List[U32]
+	pub offsets: List[I64]
+}
+
+def PackIndex {
+	/// Parses and verifies a Git `.idx` v2 byte buffer (magic `\xFFtOc`, version 2, SHA-1 trailer).
+	pub fun Parse(raw: Slice[U8], limits: GitLimits) -> PackIndex ! GitError {
+		let n = raw.Len()
+		// Minimum size: 8 header + 1024 fanout + 20 pack checksum + 20 idx checksum = 1072 bytes.
+		if n < 1072 {
+			return .Err(GitError.New(.InvalidPack, "pack idx shorter than minimum 1072 bytes"))
+		}
+		if raw[0] != 0xFFu8 || raw[1] != b't' || raw[2] != b'O' || raw[3] != b'c' {
+			return .Err(GitError.New(.InvalidPack, "invalid pack idx v2 magic"))
+		}
+		let ver = ReadU32BePack(raw, 4)
+		if ver != 2u32 {
+			return .Err(GitError.New(.InvalidPack, "unsupported pack idx version"))
+		}
+		let wantSum = try ObjectId.FromBytes(raw[n - 20..n])
+		let gotSum = ObjectId{ bytes: Sha1Sum(raw[0..n - 20]) }
+		if !gotSum.Eq(wantSum) {
+			return .Err(GitError.New(.Corrupt, "pack idx SHA-1 trailer mismatch"))
+		}
+		var fanout = Array[I64, 256].Zero()
+		var prevCount: I64 = 0
+		var fi: I64 = 0
+		for fi < 256 {
+			let c = ReadU32BePack(raw, 8 + fi * 4) as I64
+			if c < prevCount {
+				return .Err(GitError.New(.InvalidPack, "non-monotonic pack idx fanout table"))
+			}
+			fanout[fi] = c
+			prevCount = c
+			fi += 1
+		}
+		let count = fanout[255]
+		if count > limits.maxPackObjects {
+			return .Err(GitError.New(.LimitExceeded, "pack idx object count exceeds maxPackObjects"))
+		}
+		let oidStart: I64 = 8 + 1024
+		// Each entry takes 20 (OID) + 4 (CRC32) + 4 (offset32) = 28 bytes, plus 40-byte trailers.
+		if n - oidStart < 40 || count > (n - oidStart - 40) / 28 {
+			return .Err(GitError.New(.InvalidPack, "pack idx truncated for declared object count"))
+		}
+		let crcStart = oidStart + count * 20
+		let offStart = crcStart + count * 4
+		let largeStart = offStart + count * 4
+		let trailerStart = n - 40
+
+		let oids = List[ObjectId].WithCapacity(count)
+		let crcs = List[U32].WithCapacity(count)
+		let offsets = List[I64].WithCapacity(count)
+
+		var i: I64 = 0
+		for i < count {
+			let oid = try ObjectId.FromBytes(raw[oidStart + i * 20..oidStart + i * 20 + 20])
+			oids.Push(oid)
+			crcs.Push(ReadU32BePack(raw, crcStart + i * 4))
+			let off32 = ReadU32BePack(raw, offStart + i * 4)
+			if (off32 & 0x80000000u32) != 0u32 {
+				let lidx = (off32 & 0x7FFFFFFFu32) as I64
+				if trailerStart - largeStart < 8 || lidx > (trailerStart - largeStart - 8) / 8 {
+					return .Err(GitError.New(.InvalidPack, "pack idx 64-bit offset index out of bounds"))
+				}
+				let off64 = ReadU64BePack(raw, largeStart + lidx * 8) as I64
+				if off64 < 12 {
+					return .Err(GitError.New(.InvalidPack, "pack idx 64-bit offset invalid"))
+				}
+				offsets.Push(off64)
+			} else {
+				let offI = off32 as I64
+				if offI < 12 {
+					return .Err(GitError.New(.InvalidPack, "pack idx 32-bit offset invalid"))
+				}
+				offsets.Push(offI)
+			}
+			i += 1
+		}
+		.Ok(PackIndex{
+			fanout: fanout
+			count: count
+			oids: oids
+			crcs: crcs
+			offsets: offsets
+		})
+	}
+
+	/// Looks up `oid` using the 256-entry fanout table + binary search, returning its `.pack` byte offset.
+	pub fun FindOffset(self, oid: ObjectId) -> ?I64 {
+		if self.count == 0 {
+			return .None
+		}
+		let bucket = oid.bytes[0] as I64
+		var lo: I64 = if bucket == 0 {
+			0
+		} else {
+			self.fanout[bucket - 1]
+		}
+		var hi: I64 = self.fanout[bucket]
+		for lo < hi {
+			let mid = lo + (hi - lo) / 2
+			let cmp = self.oids[mid].Compare(oid)
+			if cmp == 0 {
+				return .Some(self.offsets[mid])
+			}
+			if cmp < 0 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		.None
+	}
+}
+
+fun ReadDeltaVarint(data: Slice[U8], var pos: I64) -> I64 ! GitError {
+	var result: I64 = 0
+	var shift: I64 = 0
+	let n = data.Len()
+	for true {
+		if pos >= n {
+			return .Err(GitError.New(.InvalidPack, "truncated delta size varint"))
+		}
+		let b = data[pos] as I64
+		pos += 1
+		if shift > 56 {
+			return .Err(GitError.New(.InvalidPack, "delta varint overflow"))
+		}
+		result = result | ((b & 0x7F) << shift)
+		if (b & 0x80) == 0 {
+			return .Ok(result)
+		}
+		shift += 7
+	}
+	.Err(GitError.New(.InvalidPack, "unreachable"))
+}
+
+/// Applies a Git packfile delta instruction stream to `base`, enforcing `maxOutput`.
+pub fun ApplyDelta(base: Slice[U8], delta: Slice[U8], maxOutput: I64) -> List[U8] ! GitError {
+	var pos: I64 = 0
+	let srcSize = try ReadDeltaVarint(delta, var pos)
+	if srcSize != base.Len() {
+		return .Err(GitError.New(.Corrupt, "delta source size mismatch"))
+	}
+	let dstSize = try ReadDeltaVarint(delta, var pos)
+	if dstSize < 0 || dstSize > maxOutput {
+		return .Err(GitError.New(.LimitExceeded, "delta target size exceeds maxObjectBytes"))
+	}
+	let out = List[U8].WithCapacity(dstSize)
+	let dn = delta.Len()
+	for pos < dn {
+		let cmd = delta[pos] as I64
+		pos += 1
+		if (cmd & 0x80) != 0 {
+			// Copy command.
+			var off: I64 = 0
+			var size: I64 = 0
+			if (cmd & 0x01) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy offset"))
+				}
+				off = off | (delta[pos] as I64)
+				pos += 1
+			}
+			if (cmd & 0x02) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy offset"))
+				}
+				off = off | ((delta[pos] as I64) << 8)
+				pos += 1
+			}
+			if (cmd & 0x04) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy offset"))
+				}
+				off = off | ((delta[pos] as I64) << 16)
+				pos += 1
+			}
+			if (cmd & 0x08) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy offset"))
+				}
+				off = off | ((delta[pos] as I64) << 24)
+				pos += 1
+			}
+			if (cmd & 0x10) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy size"))
+				}
+				size = size | (delta[pos] as I64)
+				pos += 1
+			}
+			if (cmd & 0x20) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy size"))
+				}
+				size = size | ((delta[pos] as I64) << 8)
+				pos += 1
+			}
+			if (cmd & 0x40) != 0 {
+				if pos >= dn {
+					return .Err(GitError.New(.InvalidPack, "truncated delta copy size"))
+				}
+				size = size | ((delta[pos] as I64) << 16)
+				pos += 1
+			}
+			if size == 0 {
+				size = 0x10000
+			}
+			if off < 0 || off > base.Len() || size > base.Len() - off {
+				return .Err(GitError.New(.InvalidPack, "delta copy out of base bounds"))
+			}
+			if size > dstSize - out.Len() {
+				return .Err(GitError.New(.InvalidPack, "delta copy exceeds target size"))
+			}
+			out.AppendSlice(base[off..off + size])
+		} else if cmd != 0 {
+			// Insert command (1..127 literal bytes).
+			if dn - pos < cmd {
+				return .Err(GitError.New(.InvalidPack, "truncated delta insert payload"))
+			}
+			if cmd > dstSize - out.Len() {
+				return .Err(GitError.New(.InvalidPack, "delta insert exceeds target size"))
+			}
+			out.AppendSlice(delta[pos..pos + cmd])
+			pos += cmd
+		} else {
+			return .Err(GitError.New(.InvalidPack, "reserved delta opcode 0"))
+		}
+	}
+	if out.Len() != dstSize {
+		return .Err(GitError.New(.Corrupt, "delta reconstructed size mismatch"))
+	}
+	.Ok(out)
+}
+
+struct PackHeader {
+	objTypeCode: I64
+	size: I64
+	nextPos: I64
+}
+
+fun ReadPackObjHeader(pack: Slice[U8], start: I64) -> PackHeader ! GitError {
+	let n = pack.Len()
+	if start < 12 || start >= n - 20 {
+		return .Err(GitError.New(.InvalidPack, "pack entry offset out of bounds"))
+	}
+	var pos = start
+	var b = pack[pos] as I64
+	pos += 1
+	let typeCode = (b >> 4) & 0x07
+	var size = b & 0x0F
+	var shift: I64 = 4
+	for (b & 0x80) != 0 {
+		if pos >= n - 20 {
+			return .Err(GitError.New(.InvalidPack, "truncated pack entry header"))
+		}
+		if shift > 56 {
+			return .Err(GitError.New(.InvalidPack, "pack entry size overflow"))
+		}
+		b = pack[pos] as I64
+		pos += 1
+		size = size | ((b & 0x7F) << shift)
+		shift += 7
+	}
+	.Ok(PackHeader{ objTypeCode: typeCode; size: size; nextPos: pos })
+}
+
+fun ReadOfsDeltaBack(pack: Slice[U8], start: I64) -> struct(I64, I64) ! GitError {
+	let n = pack.Len()
+	var pos = start
+	if pos >= n - 20 {
+		return .Err(GitError.New(.InvalidPack, "truncated OFS_DELTA offset"))
+	}
+	var b = pack[pos] as I64
+	pos += 1
+	var back = b & 0x7F
+	for (b & 0x80) != 0 {
+		if pos >= n - 20 {
+			return .Err(GitError.New(.InvalidPack, "truncated OFS_DELTA offset"))
+		}
+		if back > 0x007FFFFFFFFFFFFF {
+			return .Err(GitError.New(.InvalidPack, "OFS_DELTA offset overflow"))
+		}
+		b = pack[pos] as I64
+		pos += 1
+		back = ((back + 1) << 7) | (b & 0x7F)
+	}
+	.Ok(.(back, pos))
+}
+
+/// Validates a Packfile v2 header (`PACK`, version 2) and trailing 20-byte SHA-1 checksum.
+pub fun ValidatePackFile(pack: Slice[U8]) -> I64 ! GitError {
+	let n = pack.Len()
+	if n < 32 {
+		return .Err(GitError.New(.InvalidPack, "pack file shorter than 32 bytes"))
+	}
+	if pack[0] != b'P' || pack[1] != b'A' || pack[2] != b'C' || pack[3] != b'K' {
+		return .Err(GitError.New(.InvalidPack, "invalid PACK magic"))
+	}
+	let ver = ReadU32BePack(pack, 4)
+	if ver != 2u32 {
+		return .Err(GitError.New(.InvalidPack, "unsupported PACK version"))
+	}
+	let wantSum = try ObjectId.FromBytes(pack[n - 20..n])
+	let gotSum = ObjectId{ bytes: Sha1Sum(pack[0..n - 20]) }
+	if !gotSum.Eq(wantSum) {
+		return .Err(GitError.New(.Corrupt, "PACK SHA-1 trailer mismatch"))
+	}
+	.Ok(ReadU32BePack(pack, 8) as I64)
+}
+
+/// Reads and reconstructs the object stored at `offset` inside a validated Packfile v2.
+/// Supports `OBJ_COMMIT`/`TREE`/`BLOB`/`TAG`, `OFS_DELTA`, and `REF_DELTA` (bounded by `maxDeltaDepth`).
+pub fun ReadPackObjectAt(
+	pack: Slice[U8],
+	idx: PackIndex,
+	offset: I64,
+	limits: GitLimits,
+	depth: I64,
+) -> RawObject ! GitError {
+	if depth > limits.maxDeltaDepth {
+		return .Err(GitError.New(.LimitExceeded, "pack delta chain exceeds maxDeltaDepth"))
+	}
+	let hdr = try ReadPackObjHeader(pack, offset)
+	if hdr.size < 0 || hdr.size > limits.maxObjectBytes {
+		return .Err(GitError.New(.LimitExceeded, "pack object size exceeds maxObjectBytes"))
+	}
+	let bodySlice = pack[0..pack.Len() - 20]
+	if hdr.objTypeCode >= PACK_OBJ_COMMIT && hdr.objTypeCode <= PACK_OBJ_TAG {
+		let objType = try ObjectType.FromPackCode(hdr.objTypeCode)
+		let dec = try ZlibDecompressPrefix(bodySlice, hdr.nextPos, limits.maxObjectBytes)
+		if dec.data.Len() != hdr.size {
+			return .Err(GitError.New(.Corrupt, "pack object decompressed size mismatch"))
+		}
+		return .Ok(RawObject{ objType: objType; data: dec.data })
+	}
+	if hdr.objTypeCode == PACK_OBJ_OFS_DELTA {
+		let ofs = try ReadOfsDeltaBack(pack, hdr.nextPos)
+		let back = ofs.0
+		if back <= 0 || back >= offset || offset - back < 12 {
+			return .Err(GitError.New(.InvalidPack, "OFS_DELTA points outside pack body"))
+		}
+		let baseObj = try ReadPackObjectAt(pack, idx, offset - back, limits, depth + 1)
+		let dec = try ZlibDecompressPrefix(bodySlice, ofs.1, limits.maxObjectBytes)
+		let patched = try ApplyDelta(baseObj.data.AsSlice(), dec.data.AsSlice(), limits.maxObjectBytes)
+		return .Ok(RawObject{ objType: baseObj.objType; data: patched })
+	}
+	if hdr.objTypeCode == PACK_OBJ_REF_DELTA {
+		let pos = hdr.nextPos
+		if bodySlice.Len() - pos < 20 {
+			return .Err(GitError.New(.InvalidPack, "truncated REF_DELTA base OID"))
+		}
+		let baseOid = try ObjectId.FromBytes(bodySlice[pos..pos + 20])
+		let baseOff = match idx.FindOffset(baseOid) {
+			.Some(o) => o
+			.None => return .Err(GitError.New(.NotFound, "REF_DELTA base object not found in pack idx"))
+		}
+		let baseObj = try ReadPackObjectAt(pack, idx, baseOff, limits, depth + 1)
+		let dec = try ZlibDecompressPrefix(bodySlice, pos + 20, limits.maxObjectBytes)
+		let patched = try ApplyDelta(baseObj.data.AsSlice(), dec.data.AsSlice(), limits.maxObjectBytes)
+		return .Ok(RawObject{ objType: baseObj.objType; data: patched })
+	}
+	.Err(GitError.New(.InvalidPack, "unknown pack object type code"))
+}
+
+/// Input object for `EncodePackV2`.
+pub struct PackWriteItem {
+	pub objType: ObjectType
+	pub data: List[U8]
+}
+
+/// Encoded Packfile v2 + matching `.idx` v2 pair.
+pub struct EncodedPack {
+	pub packBytes: List[U8]
+	pub idxBytes: List[U8]
+	pub packChecksum: ObjectId
+}
+
+struct WrittenPackMeta {
+	oid: ObjectId
+	offset: I64
+	crc: U32
+}
+
+fun WritePackHeaderVar(out: List[U8], typeCode: I64, size: I64) {
+	var rem = size
+	var first = (typeCode << 4) | (rem & 0x0F)
+	rem = rem >> 4
+	if rem > 0 {
+		first = first | 0x80
+	}
+	out.Push(first as U8)
+	for rem > 0 {
+		var b = rem & 0x7F
+		rem = rem >> 7
+		if rem > 0 {
+			b = b | 0x80
+		}
+		out.Push(b as U8)
+	}
+}
+
+/// Encodes `items` into a valid Packfile v2 (`.pack`) and matching `.idx` v2 byte buffers.
+pub fun EncodePackV2(items: List[PackWriteItem]) -> EncodedPack {
+	let pack = List[U8].WithCapacity(32 + items.Len() * 64)
+	pack.AppendSlice(b"PACK")
+	PushU32BePack(pack, 2u32)
+	PushU32BePack(pack, items.Len() as U32)
+
+	let metas = List[WrittenPackMeta].WithCapacity(items.Len())
+	var i: I64 = 0
+	for i < items.Len() {
+		let item = items[i]
+		let startOff = pack.Len()
+		let oid = HashObjectBytes(item.objType, item.data.AsSlice())
+		WritePackHeaderVar(pack, item.objType.PackCode(), item.data.Len())
+		let z = ZlibCompress(item.data.AsSlice())
+		pack.AppendSlice(z.AsSlice())
+		let crc = hash.Crc32(pack.AsSlice()[startOff..pack.Len()])
+		metas.Push(WrittenPackMeta{ oid: oid; offset: startOff; crc: crc })
+		i += 1
+	}
+
+	let packChecksum = ObjectId{ bytes: Sha1Sum(pack.AsSlice()) }
+	let pcs = packChecksum.bytes
+	pack.AppendSlice(pcs.AsSlice())
+
+	// Sort metas by OID for `.idx` v2.
+	var s: I64 = 1
+	for s < metas.Len() {
+		let cur = metas[s]
+		var j = s - 1
+		for j >= 0 && metas[j].oid.Compare(cur.oid) > 0 {
+			metas[j + 1] = metas[j]
+			j -= 1
+		}
+		metas[j + 1] = cur
+		s += 1
+	}
+
+	var fanout = Array[U32, 256].Zero()
+	i = 0
+	for i < metas.Len() {
+		let bucket = metas[i].oid.bytes[0] as I64
+		var b = bucket
+		for b < 256 {
+			fanout[b] = fanout[b] + 1u32
+			b += 1
+		}
+		i += 1
+	}
+
+	let idx = List[U8].WithCapacity(1072 + metas.Len() * 28)
+	idx.Push(0xFFu8)
+	idx.Push(b't')
+	idx.Push(b'O')
+	idx.Push(b'c')
+	PushU32BePack(idx, 2u32)
+	var fi: I64 = 0
+	for fi < 256 {
+		PushU32BePack(idx, fanout[fi])
+		fi += 1
+	}
+	i = 0
+	for i < metas.Len() {
+		let ob = metas[i].oid.bytes
+		idx.AppendSlice(ob.AsSlice())
+		i += 1
+	}
+	i = 0
+	for i < metas.Len() {
+		PushU32BePack(idx, metas[i].crc)
+		i += 1
+	}
+	let largeOffsets: List[U64] = []
+	i = 0
+	for i < metas.Len() {
+		let off = metas[i].offset
+		if off <= 0x7FFFFFFF {
+			PushU32BePack(idx, off as U32)
+		} else {
+			let lidx = largeOffsets.Len() as U32
+			largeOffsets.Push(off as U64)
+			PushU32BePack(idx, 0x80000000u32 | lidx)
+		}
+		i += 1
+	}
+	i = 0
+	for i < largeOffsets.Len() {
+		PushU64BePack(idx, largeOffsets[i])
+		i += 1
+	}
+	idx.AppendSlice(pcs.AsSlice())
+	let idxChecksum = Sha1Sum(idx.AsSlice())
+	idx.AppendSlice(idxChecksum.AsSlice())
+
+	EncodedPack{ packBytes: pack; idxBytes: idx; packChecksum: packChecksum }
+}

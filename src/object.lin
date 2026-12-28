@@ -1,0 +1,374 @@
+//! Loose Git object encoding/decoding (`blob`, `tree`, `commit`, `tag`).
+
+import std.fs
+
+fun AppendDecimalI64(out: List[U8], val: I64) {
+	if val == 0 {
+		out.Push(b'0')
+		return
+	}
+	var rev = Array[U8, 20].Zero()
+	var n = val
+	var r: I64 = 0
+	for n > 0 {
+		rev[r] = (b'0' as I64 + n % 10) as U8
+		n = n / 10
+		r += 1
+	}
+	for r > 0 {
+		r -= 1
+		out.Push(rev[r])
+	}
+}
+
+/// Serializes a Git object as `<type> <size>\0<data>`.
+pub fun EncodeLooseRaw(objType: ObjectType, data: Slice[U8]) -> List[U8] {
+	let typeBytes = objType.Name().Bytes()
+	let out = List[U8].WithCapacity(typeBytes.Len() + 24 + data.Len())
+	out.AppendSlice(typeBytes)
+	out.Push(b' ')
+	AppendDecimalI64(out, data.Len())
+	out.Push(0u8)
+	out.AppendSlice(data)
+	out
+}
+
+/// Encodes and zlib-compresses a loose object file, returning `(oid, compressedBytes)`.
+pub fun EncodeLooseObject(objType: ObjectType, data: Slice[U8]) -> struct(ObjectId, List[U8]) {
+	let raw = EncodeLooseRaw(objType, data)
+	let oid = ObjectId{ bytes: Sha1Sum(raw.AsSlice()) }
+	let z = ZlibCompress(raw.AsSlice())
+	.(oid, z)
+}
+
+/// Decompresses and parses a loose Git object file, verifying header size and optional SHA-1 OID.
+pub fun DecodeLooseObject(compressed: Slice[U8], expectOid: ?ObjectId, limits: GitLimits) -> RawObject ! GitError {
+	let raw = try ZlibDecompress(compressed, limits.maxObjectBytes + 64)
+	let slice = raw.AsSlice()
+	if let .Some(want) = expectOid {
+		let got = ObjectId{ bytes: Sha1Sum(slice) }
+		if !got.Eq(want) {
+			return .Err(GitError.New(.Corrupt, "loose object SHA-1 mismatch"))
+		}
+	}
+	let n = slice.Len()
+	var sp: I64 = -1
+	var nul: I64 = -1
+	var i: I64 = 0
+	for i < n && i < 64 {
+		let b = slice[i]
+		if b == b' ' && sp < 0 {
+			sp = i
+		} else if b == 0u8 {
+			nul = i
+			break
+		}
+		i += 1
+	}
+	if sp <= 0 || nul <= sp + 1 {
+		return .Err(GitError.New(.InvalidObject, "malformed loose object header"))
+	}
+	let typeName = String.FromBytes(slice[0..sp])
+	let objType = try ObjectType.FromName(typeName)
+	var declaredSize: I64 = 0
+	var k = sp + 1
+	for k < nul {
+		let b = slice[k]
+		if b < b'0' || b > b'9' {
+			return .Err(GitError.New(.InvalidObject, "non-digit in object header size"))
+		}
+		let d = (b - b'0') as I64
+		if declaredSize > (limits.maxObjectBytes - d) / 10 {
+			return .Err(GitError.New(.LimitExceeded, "object size exceeds limit"))
+		}
+		declaredSize = declaredSize * 10 + d
+		k += 1
+	}
+	let bodyStart = nul + 1
+	let bodyLen = n - bodyStart
+	if bodyLen != declaredSize {
+		return .Err(GitError.New(.Corrupt, "object header size does not match payload"))
+	}
+	let body = List[U8].WithCapacity(bodyLen)
+	if bodyLen > 0 {
+		body.AppendSlice(slice[bodyStart..n])
+	}
+	.Ok(RawObject{ objType: objType; data: body })
+}
+
+/// Parses a binary Git `tree` payload into validated `TreeEntry` items.
+pub fun ParseTree(data: Slice[U8], limits: GitLimits) -> List[TreeEntry] ! GitError {
+	let n = data.Len()
+	let out: List[TreeEntry] = []
+	var pos: I64 = 0
+	for pos < n {
+		if out.Len() >= limits.maxTreeEntries {
+			return .Err(GitError.New(.LimitExceeded, "tree entry count exceeds maxTreeEntries"))
+		}
+		var sp = pos
+		for sp < n && data[sp] != b' ' {
+			sp += 1
+		}
+		if sp <= pos || sp >= n {
+			return .Err(GitError.New(.InvalidObject, "malformed tree entry mode"))
+		}
+		let mode = String.FromBytes(data[pos..sp])
+		var nul = sp + 1
+		for nul < n && data[nul] != 0u8 {
+			nul += 1
+		}
+		if nul <= sp + 1 || nul >= n {
+			return .Err(GitError.New(.InvalidObject, "malformed tree entry name"))
+		}
+		let name = String.FromBytes(data[sp + 1..nul])
+		try ValidateTreeEntryName(name)
+		let oidStart = nul + 1
+		if n - oidStart < 20 {
+			return .Err(GitError.New(.InvalidObject, "truncated tree entry SHA-1"))
+		}
+		let oid = try ObjectId.FromBytes(data[oidStart..oidStart + 20])
+		out.Push(TreeEntry{ mode: mode; name: name; oid: oid })
+		pos = oidStart + 20
+	}
+	.Ok(out)
+}
+
+fun CompareTreeEntryOrder(a: TreeEntry, b: TreeEntry) -> I64 {
+	let aIsDir = a.mode == "40000" || a.mode == "040000"
+	let bIsDir = b.mode == "40000" || b.mode == "040000"
+	let ab = a.name.Bytes()
+	let bb = b.name.Bytes()
+	let al = ab.Len() + (if aIsDir { 1 } else { 0 })
+	let bl = bb.Len() + (if bIsDir { 1 } else { 0 })
+	let minL = if al < bl { al } else { bl }
+	var i: I64 = 0
+	for i < minL {
+		let ca = if i < ab.Len() {
+			ab[i] as I64
+		} else {
+			b'/' as I64
+		}
+		let cb = if i < bb.Len() {
+			bb[i] as I64
+		} else {
+			b'/' as I64
+		}
+		if ca < cb {
+			return -1
+		}
+		if ca > cb {
+			return 1
+		}
+		i += 1
+	}
+	if al < bl {
+		return -1
+	}
+	if al > bl {
+		return 1
+	}
+	0
+}
+
+/// Encodes `entries` in canonical Git tree sort order (`directories sorted with trailing '/'`).
+pub fun EncodeTree(entries: List[TreeEntry]) -> List[U8] ! GitError {
+	let sorted = List[TreeEntry].WithCapacity(entries.Len())
+	var i: I64 = 0
+	for i < entries.Len() {
+		let e = entries[i]
+		try ValidateTreeEntryName(e.name)
+		// Normalize "040000" -> "40000" as required by `git fsck`.
+		let normMode = if e.mode == "040000" { "40000" } else { e.mode }
+		sorted.Push(TreeEntry{ mode: normMode; name: e.name; oid: e.oid })
+		i += 1
+	}
+	// Stable insertion sort (canonical Git tree ordering).
+	var s: I64 = 1
+	for s < sorted.Len() {
+		let cur = sorted[s]
+		var j = s - 1
+		for j >= 0 && CompareTreeEntryOrder(sorted[j], cur) > 0 {
+			sorted[j + 1] = sorted[j]
+			j -= 1
+		}
+		sorted[j + 1] = cur
+		s += 1
+	}
+	let out = List[U8].WithCapacity(sorted.Len() * 36)
+	i = 0
+	for i < sorted.Len() {
+		let e = sorted[i]
+		out.AppendSlice(e.mode.Bytes())
+		out.Push(b' ')
+		out.AppendSlice(e.name.Bytes())
+		out.Push(0u8)
+		let b = e.oid.bytes
+		out.AppendSlice(b.AsSlice())
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parses a Git `commit` object payload.
+pub fun ParseCommit(data: Slice[U8]) -> CommitObj ! GitError {
+	let text = String.FromBytes(data)
+	let n = text.Len()
+	var pos: I64 = 0
+	var treeOid = ObjectId.Zero()
+	var hasTree = false
+	let parents: List[ObjectId] = []
+	var author = ""
+	var committer = ""
+	var message = ""
+
+	for pos < n {
+		var nl = pos
+		for nl < n && text.ByteAt(nl) != b'\n' {
+			nl += 1
+		}
+		if nl == pos {
+			message = if nl + 1 < n {
+				text.Slice(nl + 1, n)
+			} else {
+				""
+			}
+			break
+		}
+		let line = text.Slice(pos, nl)
+		if line.StartsWith("tree ") {
+			treeOid = try ObjectId.FromHex(line.Slice(5, line.Len()))
+			hasTree = true
+		} else if line.StartsWith("parent ") {
+			parents.Push(try ObjectId.FromHex(line.Slice(7, line.Len())))
+		} else if line.StartsWith("author ") {
+			author = line.Slice(7, line.Len())
+		} else if line.StartsWith("committer ") {
+			committer = line.Slice(10, line.Len())
+		}
+		pos = if nl < n { nl + 1 } else { n }
+	}
+	if !hasTree {
+		return .Err(GitError.New(.InvalidObject, "commit missing tree header"))
+	}
+	.Ok(CommitObj{
+		tree: treeOid
+		parents: parents
+		author: author
+		committer: committer
+		message: message
+	})
+}
+
+/// Encodes a Git `commit` object payload.
+pub fun EncodeCommit(c: CommitObj) -> List[U8] {
+	let sb = StringBuilder.WithCapacity(256 + c.message.Len())
+	sb.Append("tree ")
+	sb.Append(c.tree.ToHex())
+	sb.AppendByte(b'\n')
+	var i: I64 = 0
+	for i < c.parents.Len() {
+		sb.Append("parent ")
+		sb.Append(c.parents[i].ToHex())
+		sb.AppendByte(b'\n')
+		i += 1
+	}
+	sb.Append("author ")
+	sb.Append(c.author)
+	sb.AppendByte(b'\n')
+	sb.Append("committer ")
+	sb.Append(c.committer)
+	sb.Append("\n\n")
+	sb.Append(c.message)
+	if c.message.Len() == 0 || c.message.ByteAt(c.message.Len() - 1) != b'\n' {
+		sb.AppendByte(b'\n')
+	}
+	let s = sb.Build()
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+/// Parses a Git annotated `tag` object payload.
+pub fun ParseTag(data: Slice[U8]) -> TagObj ! GitError {
+	let text = String.FromBytes(data)
+	let n = text.Len()
+	var pos: I64 = 0
+	var objOid = ObjectId.Zero()
+	var hasObj = false
+	var objType = ObjectType.Commit
+	var tagName = ""
+	var tagger = ""
+	var message = ""
+	for pos < n {
+		var nl = pos
+		for nl < n && text.ByteAt(nl) != b'\n' {
+			nl += 1
+		}
+		if nl == pos {
+			message = if nl + 1 < n {
+				text.Slice(nl + 1, n)
+			} else {
+				""
+			}
+			break
+		}
+		let line = text.Slice(pos, nl)
+		if line.StartsWith("object ") {
+			objOid = try ObjectId.FromHex(line.Slice(7, line.Len()))
+			hasObj = true
+		} else if line.StartsWith("type ") {
+			objType = try ObjectType.FromName(line.Slice(5, line.Len()))
+		} else if line.StartsWith("tag ") {
+			tagName = line.Slice(4, line.Len())
+		} else if line.StartsWith("tagger ") {
+			tagger = line.Slice(7, line.Len())
+		}
+		pos = if nl < n { nl + 1 } else { n }
+	}
+	if !hasObj {
+		return .Err(GitError.New(.InvalidObject, "tag missing object header"))
+	}
+	.Ok(TagObj{
+		object: objOid
+		objType: objType
+		tagName: tagName
+		tagger: tagger
+		message: message
+	})
+}
+
+/// Computes the filesystem path `.git/objects/xx/yyyy...` for `oid`.
+pub fun LooseObjectPath(gitDir: String, oid: ObjectId) -> String {
+	let hex = oid.ToHex()
+	gitDir + "/objects/" + hex.Slice(0, 2) + "/" + hex.Slice(2, 40)
+}
+
+/// Reads a loose object from `gitDir/objects/xx/yyyy...`, verifying SHA-1.
+pub fun ReadLooseObject(gitDir: String, oid: ObjectId, limits: GitLimits) -> RawObject ! GitError {
+	let p = LooseObjectPath(gitDir, oid)
+	let raw = match fs.ReadBytes(p) {
+		.Ok(b) => b
+		.Err(_) => return .Err(GitError.New(.NotFound, "loose object not found: " + oid.ToHex()))
+	}
+	DecodeLooseObject(raw.AsSlice(), .Some(oid), limits)
+}
+
+/// Writes a loose object to `gitDir/objects/xx/yyyy...` and returns its `ObjectId`.
+pub fun WriteLooseObject(gitDir: String, objType: ObjectType, data: Slice[U8]) -> ObjectId ! GitError {
+	let pair = EncodeLooseObject(objType, data)
+	let oid = pair.0
+	let hex = oid.ToHex()
+	let dir = gitDir + "/objects/" + hex.Slice(0, 2)
+	let filePath = dir + "/" + hex.Slice(2, 40)
+	if !fs.Exists(filePath) {
+		match fs.EnsureDir(dir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir loose object dir: " + e.ToString()))
+		}
+		match fs.WriteBytes(filePath, pair.1.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "write loose object: " + e.ToString()))
+		}
+	}
+	.Ok(oid)
+}
