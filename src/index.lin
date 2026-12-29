@@ -111,3 +111,127 @@ pub fun ParseIndex(raw: Slice[U8], limits: GitLimits) -> List[IndexEntry] ! GitE
 	}
 	.Ok(entries)
 }
+
+fun PushU32BeIdx(out: List[U8], v: U32) {
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun PushU16BeIdx(out: List[U8], v: U16) {
+	out.Push(((v >> 8u16) & 0xFFu16) as U8)
+	out.Push((v & 0xFFu16) as U8)
+}
+
+fun ComparePathBytesIdx(a: String, b: String) -> I64 {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	let minL = if ab.Len() < bb.Len() {
+		ab.Len()
+	} else {
+		bb.Len()
+	}
+	var i: I64 = 0
+	for i < minL {
+		if ab[i] < bb[i] {
+			return -1
+		}
+		if ab[i] > bb[i] {
+			return 1
+		}
+		i += 1
+	}
+	if ab.Len() < bb.Len() {
+		return -1
+	}
+	if ab.Len() > bb.Len() {
+		return 1
+	}
+	0
+}
+
+/// Encodes `entries` into a valid DIRC v2 `.git/index` buffer sorted by path bytes,
+/// with each entry padded to an 8-byte boundary and a trailing 20-byte SHA-1 checksum.
+pub fun EncodeIndex(entries: List[IndexEntry]) -> List[U8] ! GitError {
+	let sorted = List[IndexEntry].WithCapacity(entries.Len())
+	var i: I64 = 0
+	for i < entries.Len() {
+		let e = entries[i]
+		try ValidateRepoPath(e.path)
+		sorted.Push(e)
+		i += 1
+	}
+	// Deterministic insertion sort by raw path bytes (Git index order).
+	var s: I64 = 1
+	for s < sorted.Len() {
+		let cur = sorted[s]
+		var j = s - 1
+		for j >= 0 && ComparePathBytesIdx(sorted[j].path, cur.path) > 0 {
+			sorted[j + 1] = sorted[j]
+			j -= 1
+		}
+		sorted[j + 1] = cur
+		s += 1
+	}
+	let out = List[U8].WithCapacity(32 + sorted.Len() * 80)
+	out.Push(b'D')
+	out.Push(b'I')
+	out.Push(b'R')
+	out.Push(b'C')
+	PushU32BeIdx(out, 2u32)
+	PushU32BeIdx(out, sorted.Len() as U32)
+
+	i = 0
+	for i < sorted.Len() {
+		let e = sorted[i]
+		let entryStart = out.Len()
+		// ctime sec, ctime nsec
+		PushU32BeIdx(out, e.ctimeSec)
+		PushU32BeIdx(out, 0u32)
+		// mtime sec, mtime nsec
+		PushU32BeIdx(out, e.mtimeSec)
+		PushU32BeIdx(out, 0u32)
+		// dev, ino
+		PushU32BeIdx(out, 0u32)
+		PushU32BeIdx(out, 0u32)
+		// mode
+		PushU32BeIdx(out, e.mode)
+		// uid, gid
+		PushU32BeIdx(out, 0u32)
+		PushU32BeIdx(out, 0u32)
+		// file size
+		PushU32BeIdx(out, e.fileSize)
+		// 20-byte SHA-1 OID
+		let oidBytes = e.oid.bytes
+		out.AppendSlice(oidBytes.AsSlice())
+		// Flags: preserve stage bits (0x3000) and set name length capped at 0x0FFF.
+		let pathBytes = e.path.Bytes()
+		let lenField = if pathBytes.Len() < 0x0FFF {
+			pathBytes.Len() as U16
+		} else {
+			0x0FFFu16
+		}
+		let flags = (e.flags & 0x3000u16) | lenField
+		PushU16BeIdx(out, flags)
+		// Path + NUL terminator
+		out.AppendSlice(pathBytes)
+		out.Push(0u8)
+		// Pad to 8-byte boundary (at least the 1 NUL already written).
+		let entryLen = out.Len() - entryStart
+		let rem = entryLen & 7
+		if rem != 0 {
+			let pad = 8 - rem
+			var p: I64 = 0
+			for p < pad {
+				out.Push(0u8)
+				p += 1
+			}
+		}
+		i += 1
+	}
+
+	let sum = Sha1Sum(out.AsSlice())
+	out.AppendSlice(sum.AsSlice())
+	.Ok(out)
+}

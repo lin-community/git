@@ -1,0 +1,551 @@
+//! Smart HTTP `upload-pack` (fetch/clone + side-band-64k) and `receive-pack` (push)
+//! protocol state machines over the pluggable `GitHttpTransport` DIP trait.
+
+/// HTTP response returned by a `GitHttpTransport` implementation.
+pub struct HttpResponse {
+	pub status: I64
+	pub contentType: String
+	pub body: List[U8]
+}
+
+/// Pluggable HTTP transport interface (DIP seam) for Git Smart HTTP protocol operations.
+pub trait GitHttpTransport {
+	fun Get(var self, url: String, accept: String) -> HttpResponse ! GitError
+	fun Post(var self, url: String, contentType: String, body: Slice[U8]) -> HttpResponse ! GitError
+}
+
+/// Demultiplexed output of a Smart HTTP `side-band-64k` stream.
+pub struct SideBandDemuxResult {
+	pub packBytes: List[U8]
+	pub progress: String
+	pub errorMsg: String
+	pub hasError: Bool
+}
+
+/// Demultiplexes a Git Smart HTTP `side-band-64k` / `side-band` pkt-line stream.
+/// Skips `NAK`/`ACK` negotiation lines and routes channel 1 (pack), channel 2 (progress),
+/// and channel 3 (fatal error message).
+pub fun DemuxSideBand64k(raw: Slice[U8], limits: GitLimits) -> SideBandDemuxResult ! GitError {
+	let pkts = try DecodePktLines(raw, limits)
+	let packOut = List[U8].New()
+	let progSb = StringBuilder.New()
+	let errSb = StringBuilder.New()
+	var hasError = false
+
+	var i: I64 = 0
+	for i < pkts.Len() {
+		match pkts[i] {
+			.Flush | .Delim | .ResponseEnd => {}
+			.Data(bytes) => {
+				if bytes.Len() == 0 {
+					i += 1
+					continue
+				}
+				let ch = bytes[0]
+				if ch == 1u8 {
+					if bytes.Len() > 1 {
+						packOut.AppendSlice(bytes.AsSlice()[1..bytes.Len()])
+					}
+				} else if ch == 2u8 {
+					if bytes.Len() > 1 {
+						progSb.Append(String.FromBytes(bytes.AsSlice()[1..bytes.Len()]))
+					}
+				} else if ch == 3u8 {
+					hasError = true
+					if bytes.Len() > 1 {
+						errSb.Append(String.FromBytes(bytes.AsSlice()[1..bytes.Len()]))
+					}
+				} else {
+					let line = String.FromBytes(bytes.AsSlice())
+					if line == "NAK\n" || line == "NAK" || line.StartsWith("ACK ") {
+						i += 1
+						continue
+					}
+					return .Err(GitError.New(.InvalidProtocol, "unknown side-band channel byte"))
+				}
+			}
+		}
+		i += 1
+	}
+	.Ok(SideBandDemuxResult{
+		packBytes: packOut
+		progress: progSb.Build()
+		errorMsg: errSb.Build()
+		hasError: hasError
+	})
+}
+
+/// Parses a `POST /git-upload-pack` response body either via `side-band-64k` demuxing
+/// or raw packfile extraction after the `NAK\n` pkt-line.
+pub fun ParseUploadPackResponse(
+	raw: Slice[U8],
+	useSideBand: Bool,
+	limits: GitLimits,
+) -> SideBandDemuxResult ! GitError {
+	if useSideBand {
+		return DemuxSideBand64k(raw, limits)
+	}
+	let n = raw.Len()
+	var pos: I64 = 0
+	for pos < n {
+		if n - pos >= 4 && raw[pos] == b'P' && raw[pos + 1] == b'A' && raw[pos + 2] == b'C' && raw[pos + 3] == b'K' {
+			let packOut = List[U8].WithCapacity(n - pos)
+			packOut.AppendSlice(raw[pos..n])
+			return .Ok(SideBandDemuxResult{
+				packBytes: packOut
+				progress: ""
+				errorMsg: ""
+				hasError: false
+			})
+		}
+		if n - pos < 4 {
+			return .Err(GitError.New(.InvalidProtocol, "truncated upload-pack response header"))
+		}
+		let d0 = PktHexVal(raw[pos])
+		let d1 = PktHexVal(raw[pos + 1])
+		let d2 = PktHexVal(raw[pos + 2])
+		let d3 = PktHexVal(raw[pos + 3])
+		if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+			return .Err(GitError.New(.InvalidProtocol, "invalid pkt-line in upload-pack response"))
+		}
+		let pktLen = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+		if pktLen == 0 || pktLen == 1 || pktLen == 2 {
+			pos += 4
+			continue
+		}
+		if pktLen < 4 || pktLen > n - pos {
+			return .Err(GitError.New(.InvalidProtocol, "malformed upload-pack pkt-line length"))
+		}
+		pos += pktLen
+	}
+	.Err(GitError.New(.InvalidProtocol, "upload-pack response contained no PACK payload"))
+}
+
+/// Ref update command sent during Smart HTTP `git-receive-pack` (push).
+pub struct RefUpdateCommand {
+	pub oldOid: ObjectId
+	pub newOid: ObjectId
+	pub refName: String
+}
+
+/// Per-ref status parsed from a `git-receive-pack` report-status response.
+pub struct RefUpdateStatus {
+	pub refName: String
+	pub ok: Bool
+	pub message: String
+}
+
+/// Parsed `git-receive-pack` response report.
+pub struct ReceivePackReport {
+	pub unpackOk: Bool
+	pub unpackMessage: String
+	pub statuses: List[RefUpdateStatus]
+}
+
+/// Parses an `info/refs?service=git-receive-pack` advertisement.
+pub fun ParseReceivePackRefs(raw: Slice[U8], limits: GitLimits) -> UploadPackAdvertisement ! GitError {
+	ParseUploadPackRefs(raw, limits)
+}
+
+/// Encodes a Smart HTTP `git-receive-pack` request body: command pkt-lines (with NUL-separated
+/// capabilities on the first command), `0000` flush, and optional trailing packfile bytes.
+pub fun BuildReceivePackRequest(
+	commands: List[RefUpdateCommand],
+	packBytes: Slice[U8],
+	caps: List[String],
+	limits: GitLimits,
+) -> List[U8] ! GitError {
+	if commands.Len() == 0 {
+		return .Err(GitError.New(.InvalidProtocol, "receive-pack requires at least one ref update command"))
+	}
+	let out = List[U8].WithCapacity(128 + packBytes.Len())
+	var i: I64 = 0
+	for i < commands.Len() {
+		let cmd = commands[i]
+		try ValidateRefName(cmd.refName)
+		let sb = StringBuilder.WithCapacity(128)
+		sb.Append(cmd.oldOid.ToHex())
+		sb.AppendByte(b' ')
+		sb.Append(cmd.newOid.ToHex())
+		sb.AppendByte(b' ')
+		sb.Append(cmd.refName)
+		if i == 0 && caps.Len() > 0 {
+			sb.AppendByte(0u8)
+			var ci: I64 = 0
+			for ci < caps.Len() {
+				if ci > 0 {
+					sb.AppendByte(b' ')
+				}
+				sb.Append(caps[ci])
+				ci += 1
+			}
+		}
+		sb.AppendByte(b'\n')
+		out.AppendSlice((try EncodePktString(sb.Build(), limits)).AsSlice())
+		i += 1
+	}
+	out.AppendSlice((try EncodePktLine(.Flush, limits)).AsSlice())
+	if packBytes.Len() > 0 {
+		out.AppendSlice(packBytes)
+	}
+	.Ok(out)
+}
+
+fun TrimTrailingLf(s: String) -> String {
+	if s.Len() > 0 && s.ByteAt(s.Len() - 1) == b'\n' {
+		return s.Slice(0, s.Len() - 1)
+	}
+	s
+}
+
+/// Parses a Smart HTTP `git-receive-pack` report-status response (plain or side-band-64k wrapped).
+pub fun ParseReceivePackReport(raw: Slice[U8], limits: GitLimits) -> ReceivePackReport ! GitError {
+	let pkts = try DecodePktLines(raw, limits)
+	// Unwrap side-band channel 1 payload if server wrapped report-status inside side-band-64k.
+	let statusLines: List[String] = []
+	var hasSideBand = false
+	var si: I64 = 0
+	for si < pkts.Len() {
+		match pkts[si] {
+			.Data(bytes) => {
+				if bytes.Len() > 0 && (bytes[0] == 1u8 || bytes[0] == 2u8 || bytes[0] == 3u8) {
+					hasSideBand = true
+					break
+				}
+			}
+			_ => {}
+		}
+		si += 1
+	}
+
+	let innerPkts = if hasSideBand {
+		let ch1 = List[U8].New()
+		var k: I64 = 0
+		for k < pkts.Len() {
+			match pkts[k] {
+				.Data(bytes) => {
+					if bytes.Len() > 1 && bytes[0] == 1u8 {
+						ch1.AppendSlice(bytes.AsSlice()[1..bytes.Len()])
+					} else if bytes.Len() > 1 && bytes[0] == 3u8 {
+						return .Err(GitError.New(.InvalidProtocol, String.FromBytes(bytes.AsSlice()[1..bytes.Len()])))
+					}
+				}
+				_ => {}
+			}
+			k += 1
+		}
+		try DecodePktLines(ch1.AsSlice(), limits)
+	} else {
+		pkts
+	}
+
+	var i: I64 = 0
+	for i < innerPkts.Len() {
+		match innerPkts[i] {
+			.Data(bytes) => {
+				statusLines.Push(TrimTrailingLf(String.FromBytes(bytes.AsSlice())))
+			}
+			_ => {}
+		}
+		i += 1
+	}
+
+	if statusLines.Len() == 0 {
+		return .Err(GitError.New(.InvalidProtocol, "empty receive-pack report-status"))
+	}
+	let first = statusLines[0]
+	var unpackOk = false
+	var unpackMsg = ""
+	if first == "unpack ok" {
+		unpackOk = true
+	} else if first.StartsWith("unpack ") {
+		unpackOk = false
+		unpackMsg = first.Slice(7, first.Len())
+	} else {
+		return .Err(GitError.New(.InvalidProtocol, "malformed receive-pack unpack status line"))
+	}
+
+	let statuses: List[RefUpdateStatus] = []
+	var li: I64 = 1
+	for li < statusLines.Len() {
+		let line = statusLines[li]
+		if line.StartsWith("ok ") {
+			let rname = line.Slice(3, line.Len())
+			try ValidateRefName(rname)
+			statuses.Push(RefUpdateStatus{ refName: rname; ok: true; message: "" })
+		} else if line.StartsWith("ng ") {
+			let rest = line.Slice(3, line.Len())
+			var sp: I64 = -1
+			var j: I64 = 0
+			for j < rest.Len() {
+				if rest.ByteAt(j) == b' ' {
+					sp = j
+					break
+				}
+				j += 1
+			}
+			let rname = if sp >= 0 { rest.Slice(0, sp) } else { rest }
+			let msg = if sp >= 0 {
+				rest.Slice(sp + 1, rest.Len())
+			} else {
+				""
+			}
+			try ValidateRefName(rname)
+			statuses.Push(RefUpdateStatus{ refName: rname; ok: false; message: msg })
+		} else {
+			return .Err(GitError.New(.InvalidProtocol, "malformed receive-pack ref status line"))
+		}
+		li += 1
+	}
+	.Ok(ReceivePackReport{ unpackOk: unpackOk; unpackMessage: unpackMsg; statuses: statuses })
+}
+
+/// Smart HTTP `upload-pack` protocol state.
+pub enum UploadPackState {
+	Idle
+	RefsDiscovered
+	PackReceived
+	Failed
+}
+
+def UploadPackState: Eq {
+	pub fun Eq(self, other: UploadPackState) -> Bool {
+		match self {
+			.Idle => match other {
+				.Idle => true
+				_ => false
+			}
+			.RefsDiscovered => match other {
+				.RefsDiscovered => true
+				_ => false
+			}
+			.PackReceived => match other {
+				.PackReceived => true
+				_ => false
+			}
+			.Failed => match other {
+				.Failed => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Smart HTTP `receive-pack` protocol state.
+pub enum ReceivePackState {
+	Idle
+	RefsDiscovered
+	Completed
+	Rejected
+	Failed
+}
+
+def ReceivePackState: Eq {
+	pub fun Eq(self, other: ReceivePackState) -> Bool {
+		match self {
+			.Idle => match other {
+				.Idle => true
+				_ => false
+			}
+			.RefsDiscovered => match other {
+				.RefsDiscovered => true
+				_ => false
+			}
+			.Completed => match other {
+				.Completed => true
+				_ => false
+			}
+			.Rejected => match other {
+				.Rejected => true
+				_ => false
+			}
+			.Failed => match other {
+				.Failed => true
+				_ => false
+			}
+		}
+	}
+}
+
+fun StripTrailingSlash(url: String) -> String {
+	if url.Len() > 0 && url.ByteAt(url.Len() - 1) == b'/' {
+		return url.Slice(0, url.Len() - 1)
+	}
+	url
+}
+
+fun HasCapability(caps: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < caps.Len() {
+		if caps[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// State-machine client for Smart HTTP `git-upload-pack` (fetch/clone) and `git-receive-pack` (push).
+pub struct SmartHttpClient {
+	pub baseUrl: String
+	pub limits: GitLimits
+	pub uploadState: UploadPackState
+	pub receiveState: ReceivePackState
+	pub lastProgress: String
+}
+
+def SmartHttpClient {
+	pub fun New(baseUrl: String) -> SmartHttpClient {
+		SmartHttpClient{
+			baseUrl: StripTrailingSlash(baseUrl)
+			limits: GitLimits.Default()
+			uploadState: .Idle
+			receiveState: .Idle
+			lastProgress: ""
+		}
+	}
+
+	/// Discovers advertised refs for `git-upload-pack` (`GET /info/refs?service=git-upload-pack`).
+	pub fun DiscoverUploadPackRefs[T](
+		var self,
+		var transport: T,
+	) -> UploadPackAdvertisement ! GitError where T: GitHttpTransport {
+		let url = self.baseUrl + "/info/refs?service=git-upload-pack"
+		let resp = match transport.Get(url, "application/x-git-upload-pack-advertisement") {
+			.Ok(r) => r
+			.Err(e) => {
+				self.uploadState = .Failed
+				return .Err(e)
+			}
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			self.uploadState = .Failed
+			return .Err(GitError.New(.InvalidProtocol, "upload-pack discovery HTTP " + resp.status.ToString()))
+		}
+		let adv = match ParseUploadPackRefs(resp.body.AsSlice(), self.limits) {
+			.Ok(a) => a
+			.Err(e) => {
+				self.uploadState = .Failed
+				return .Err(e)
+			}
+		}
+		self.uploadState = .RefsDiscovered
+		.Ok(adv)
+	}
+
+	/// Sends `want`/`have`/`done` negotiation and demuxes the returned packfile stream.
+	pub fun FetchPack[T](
+		var self,
+		var transport: T,
+		wants: List[ObjectId],
+		haves: List[ObjectId],
+		caps: List[String],
+	) -> SideBandDemuxResult ! GitError where T: GitHttpTransport {
+		if self.uploadState != .RefsDiscovered {
+			return .Err(GitError.New(.InvalidProtocol, "must discover upload-pack refs before FetchPack"))
+		}
+		if wants.Len() == 0 {
+			return .Err(GitError.New(.InvalidProtocol, "FetchPack requires at least one want OID"))
+		}
+		let reqBody = try BuildUploadPackRequest(wants, haves, caps, self.limits)
+		let url = self.baseUrl + "/git-upload-pack"
+		let resp = match transport.Post(url, "application/x-git-upload-pack-request", reqBody.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => {
+				self.uploadState = .Failed
+				return .Err(e)
+			}
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			self.uploadState = .Failed
+			return .Err(GitError.New(.InvalidProtocol, "upload-pack POST HTTP " + resp.status.ToString()))
+		}
+		let useSb = HasCapability(caps, "side-band-64k") || HasCapability(caps, "side-band")
+		let res = match ParseUploadPackResponse(resp.body.AsSlice(), useSb, self.limits) {
+			.Ok(d) => d
+			.Err(e) => {
+				self.uploadState = .Failed
+				return .Err(e)
+			}
+		}
+		self.lastProgress = res.progress
+		if res.hasError {
+			self.uploadState = .Failed
+			return .Err(GitError.New(.InvalidProtocol, "remote side-band error: " + res.errorMsg))
+		}
+		_ = try ValidatePackFile(res.packBytes.AsSlice())
+		self.uploadState = .PackReceived
+		.Ok(res)
+	}
+
+	/// Discovers advertised refs for `git-receive-pack` (`GET /info/refs?service=git-receive-pack`).
+	pub fun DiscoverReceivePackRefs[T](
+		var self,
+		var transport: T,
+	) -> UploadPackAdvertisement ! GitError where T: GitHttpTransport {
+		let url = self.baseUrl + "/info/refs?service=git-receive-pack"
+		let resp = match transport.Get(url, "application/x-git-receive-pack-advertisement") {
+			.Ok(r) => r
+			.Err(e) => {
+				self.receiveState = .Failed
+				return .Err(e)
+			}
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			self.receiveState = .Failed
+			return .Err(GitError.New(.InvalidProtocol, "receive-pack discovery HTTP " + resp.status.ToString()))
+		}
+		let adv = match ParseReceivePackRefs(resp.body.AsSlice(), self.limits) {
+			.Ok(a) => a
+			.Err(e) => {
+				self.receiveState = .Failed
+				return .Err(e)
+			}
+		}
+		self.receiveState = .RefsDiscovered
+		.Ok(adv)
+	}
+
+	/// Sends ref-update commands + packfile to `POST /git-receive-pack` and parses report-status.
+	pub fun PushPack[T](
+		var self,
+		var transport: T,
+		commands: List[RefUpdateCommand],
+		packBytes: Slice[U8],
+		caps: List[String],
+	) -> ReceivePackReport ! GitError where T: GitHttpTransport {
+		if self.receiveState != .RefsDiscovered {
+			return .Err(GitError.New(.InvalidProtocol, "must discover receive-pack refs before PushPack"))
+		}
+		let reqBody = try BuildReceivePackRequest(commands, packBytes, caps, self.limits)
+		let url = self.baseUrl + "/git-receive-pack"
+		let resp = match transport.Post(url, "application/x-git-receive-pack-request", reqBody.AsSlice()) {
+			.Ok(r) => r
+			.Err(e) => {
+				self.receiveState = .Failed
+				return .Err(e)
+			}
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			self.receiveState = .Failed
+			return .Err(GitError.New(.InvalidProtocol, "receive-pack POST HTTP " + resp.status.ToString()))
+		}
+		let report = match ParseReceivePackReport(resp.body.AsSlice(), self.limits) {
+			.Ok(r) => r
+			.Err(e) => {
+				self.receiveState = .Failed
+				return .Err(e)
+			}
+		}
+		var allOk = report.unpackOk
+		var i: I64 = 0
+		for i < report.statuses.Len() {
+			if !report.statuses[i].ok {
+				allOk = false
+			}
+			i += 1
+		}
+		self.receiveState = if allOk { .Completed } else { .Rejected }
+		.Ok(report)
+	}
+}

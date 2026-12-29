@@ -1,0 +1,263 @@
+//! Safe working-tree `Checkout` materializing tree/commit blobs with path-traversal and symlink guards.
+
+import std.fs
+
+/// Options controlling `CheckoutTree` / `Checkout`.
+pub struct CheckoutOptions {
+	pub updateIndex: Bool = true
+	pub rejectSymlinks: Bool = true
+	pub rejectGitlinks: Bool = true
+}
+
+/// Summary returned by a successful checkout operation.
+pub struct CheckoutResult {
+	pub filesWritten: I64
+	pub dirsCreated: I64
+	pub indexEntries: I64
+}
+
+struct CheckoutItem {
+	path: String
+	mode: String
+	oid: ObjectId
+}
+
+fun ValidateTargetDir(targetDir: String) -> Unit ! GitError {
+	let raw = targetDir.Bytes()
+	let n = raw.Len()
+	if n == 0 {
+		return .Err(GitError.New(.InvalidPath, "empty checkout target directory"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = raw[i]
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(GitError.New(.InvalidPath, "target directory contains NUL or control byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+fun EnsureNoSymlinkPrefix(targetDir: String, relPath: String) -> I64 ! GitError {
+	// Reject if targetDir itself is a symlink.
+	match fs.Lstat(targetDir) {
+		.Ok(m) => {
+			if m.isSymlink {
+				return .Err(GitError.New(.InvalidPath, "checkout target directory is a symlink"))
+			}
+			if !m.isDir {
+				return .Err(GitError.New(.InvalidPath, "checkout target path is not a directory"))
+			}
+		}
+		.Err(_) => {
+			match fs.EnsureDir(targetDir) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(GitError.New(.Io, "mkdir targetDir: " + e.ToString()))
+			}
+		}
+	}
+
+	var dirsCreated: I64 = 0
+	let raw = relPath.Bytes()
+	let n = raw.Len()
+	var segStart: I64 = 0
+	var cur = targetDir
+	var i: I64 = 0
+	for i < n {
+		if raw[i] == b'/' {
+			let seg = relPath.Slice(segStart, i)
+			cur = cur + "/" + seg
+			match fs.Lstat(cur) {
+				.Ok(m) => {
+					if m.isSymlink {
+						return .Err(GitError.New(.InvalidPath, "symlink component blocked during checkout: " + seg))
+					}
+					if !m.isDir {
+						return .Err(GitError.New(.InvalidPath, "non-directory component blocks checkout: " + seg))
+					}
+				}
+				.Err(_) => {
+					match fs.EnsureDir(cur) {
+						.Ok(_) => dirsCreated += 1
+						.Err(e) => return .Err(GitError.New(.Io, "mkdir checkout parent: " + e.ToString()))
+					}
+				}
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+
+	let fullPath = targetDir + "/" + relPath
+	match fs.Lstat(fullPath) {
+		.Ok(m) => {
+			if m.isSymlink {
+				return .Err(GitError.New(.InvalidPath, "refusing to overwrite symlink: " + relPath))
+			}
+			if m.isDir {
+				return .Err(GitError.New(.InvalidPath, "refusing to overwrite directory with file: " + relPath))
+			}
+		}
+		.Err(_) => {}
+	}
+	.Ok(dirsCreated)
+}
+
+fun ParseModeU32(mode: String) -> U32 {
+	if mode == "100755" {
+		return 0x81EDu32 // 0100755
+	}
+	if mode == "120000" {
+		return 0xA000u32 // 0120000
+	}
+	if mode == "160000" {
+		return 0xE000u32 // 0160000
+	}
+	0x81A4u32 // 0100644
+}
+
+def Repo {
+	fun CollectCheckoutItems(
+		self,
+		treeOid: ObjectId,
+		prefix: String,
+		opts: CheckoutOptions,
+		var out: List[CheckoutItem],
+		depth: I64,
+	) -> Unit ! GitError {
+		if depth > 64 {
+			return .Err(GitError.New(.LimitExceeded, "tree recursion depth exceeded during checkout"))
+		}
+		let raw = try self.ReadObject(treeOid)
+		if raw.objType != .Tree {
+			return .Err(GitError.New(.InvalidObject, "checkout expected tree object"))
+		}
+		let entries = try ParseTree(raw.data.AsSlice(), self.limits)
+		var i: I64 = 0
+		for i < entries.Len() {
+			let e = entries[i]
+			try ValidateTreeEntryName(e.name)
+			let full = if prefix.Len() == 0 {
+				e.name
+			} else {
+				prefix + "/" + e.name
+			}
+			try ValidateRepoPath(full)
+			if e.mode == "40000" || e.mode == "040000" {
+				try self.CollectCheckoutItems(e.oid, full, opts, var out, depth + 1)
+			} else if e.mode == "120000" && opts.rejectSymlinks {
+				return .Err(GitError.New(.InvalidPath, "symlink tree entry rejected: " + full))
+			} else if e.mode == "160000" && opts.rejectGitlinks {
+				return .Err(GitError.New(.InvalidPath, "gitlink/submodule entry rejected: " + full))
+			} else {
+				out.Push(CheckoutItem{ path: full; mode: e.mode; oid: e.oid })
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Safely materializes `treeOid` into `targetDir` with path-traversal and symlink guards.
+	/// When `opts.updateIndex` is true, writes a verified DIRC v2 `.git/index`.
+	pub fun CheckoutTreeWithOptions(
+		self,
+		treeOid: ObjectId,
+		targetDir: String,
+		opts: CheckoutOptions,
+	) -> CheckoutResult ! GitError {
+		try ValidateTargetDir(targetDir)
+		var items: List[CheckoutItem] = []
+		try self.CollectCheckoutItems(treeOid, "", opts, var items, 0)
+
+		match fs.EnsureDir(targetDir) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(GitError.New(.Io, "mkdir checkout target: " + e.ToString()))
+		}
+
+		var dirsCreated: I64 = 0
+		var filesWritten: I64 = 0
+		let idxEntries = List[IndexEntry].WithCapacity(items.Len())
+
+		var i: I64 = 0
+		for i < items.Len() {
+			let item = items[i]
+			try ValidateRepoPath(item.path)
+			let created = try EnsureNoSymlinkPrefix(targetDir, item.path)
+			dirsCreated += created
+
+			let obj = try self.ReadObject(item.oid)
+			if obj.objType != .Blob {
+				return .Err(GitError.New(.InvalidObject, "checkout entry is not a blob: " + item.path))
+			}
+			let dest = targetDir + "/" + item.path
+			match fs.WriteBytes(dest, obj.data.AsSlice()) {
+				.Ok(_) => filesWritten += 1
+				.Err(e) => return .Err(GitError.New(.Io, "write checkout file: " + e.ToString()))
+			}
+			idxEntries.Push(IndexEntry{
+				ctimeSec: 0u32
+				mtimeSec: 0u32
+				mode: ParseModeU32(item.mode)
+				fileSize: obj.data.Len() as U32
+				oid: item.oid
+				flags: 0u16
+				path: item.path
+			})
+			i += 1
+		}
+
+		var indexCount: I64 = 0
+		if opts.updateIndex {
+			let encodedIdx = try EncodeIndex(idxEntries)
+			let idxPath = self.gitDir + "/index"
+			let tmpPath = self.gitDir + "/index.lock"
+			match fs.WriteBytes(tmpPath, encodedIdx.AsSlice()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(GitError.New(.Io, "write index.lock: " + e.ToString()))
+			}
+			match fs.Rename(tmpPath, idxPath) {
+				.Ok(_) => indexCount = idxEntries.Len()
+				.Err(e) => {
+					_ = fs.Remove(tmpPath)
+					return .Err(GitError.New(.Io, "commit index.lock: " + e.ToString()))
+				}
+			}
+		}
+
+		.Ok(CheckoutResult{
+			filesWritten: filesWritten
+			dirsCreated: dirsCreated
+			indexEntries: indexCount
+		})
+	}
+
+	/// Safely checks out `treeOid` into `targetDir` with default safety options and index update.
+	pub fun CheckoutTree(self, treeOid: ObjectId, targetDir: String) -> CheckoutResult ! GitError {
+		self.CheckoutTreeWithOptions(treeOid, targetDir, CheckoutOptions{})
+	}
+
+	/// Resolves `rev` (branch, tag, commit, or tree) and safely checks it out into `self.workDir`.
+	pub fun Checkout(self, rev: String) -> CheckoutResult ! GitError {
+		let oid = try self.RevParse(rev)
+		var curOid = oid
+		var hops: I64 = 0
+		for hops < 8 {
+			let raw = try self.ReadObject(curOid)
+			match raw.objType {
+				.Tree => return self.CheckoutTree(curOid, self.workDir)
+				.Commit => {
+					let c = try ParseCommit(raw.data.AsSlice())
+					return self.CheckoutTree(c.tree, self.workDir)
+				}
+				.Tag => {
+					let tg = try ParseTag(raw.data.AsSlice())
+					curOid = tg.object
+					hops += 1
+				}
+				.Blob => return .Err(GitError.New(.InvalidObject, "cannot checkout a blob object"))
+			}
+		}
+		.Err(GitError.New(.LimitExceeded, "tag dereference depth exceeded during checkout"))
+	}
+}

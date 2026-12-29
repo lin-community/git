@@ -1,0 +1,474 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.process
+import std.testing
+import std.time
+
+fun BytesFromStr(s: String) -> List[U8] {
+	let out = List[U8].WithCapacity(s.Len())
+	out.AppendSlice(s.Bytes())
+	out
+}
+
+@Test
+fun TestEncodeParseIndexRoundTrip(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+	let oidA = HashObjectBytes(.Blob, b"aaa")
+	let oidB = HashObjectBytes(.Blob, b"bbb")
+	let oidC = HashObjectBytes(.Blob, b"ccc")
+	let entries: List[IndexEntry] = [
+		IndexEntry{
+			ctimeSec: 10u32
+			mtimeSec: 20u32
+			mode: 0x81A4u32
+			fileSize: 3u32
+			oid: oidC
+			flags: 0u16
+			path: "z/last.txt"
+		},
+		IndexEntry{
+			ctimeSec: 1u32
+			mtimeSec: 2u32
+			mode: 0x81EDu32
+			fileSize: 3u32
+			oid: oidA
+			flags: 0u16
+			path: "a.sh"
+		},
+		IndexEntry{
+			ctimeSec: 5u32
+			mtimeSec: 6u32
+			mode: 0x81A4u32
+			fileSize: 3u32
+			oid: oidB
+			flags: 0u16
+			path: "dir/mid_name_1234.txt"
+		},
+	]
+	let raw = match EncodeIndex(entries) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("EncodeIndex failed: " + e.ToString())
+			return
+		}
+	}
+	let parsed = match ParseIndex(raw.AsSlice(), lim) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ParseIndex failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(parsed.Len() == 3, "3 index entries")
+	t.Assert(parsed[0].path == "a.sh", "sorted index entry 0")
+	t.Assert(parsed[1].path == "dir/mid_name_1234.txt", "sorted index entry 1")
+	t.Assert(parsed[2].path == "z/last.txt", "sorted index entry 2")
+	t.Assert(parsed[0].oid.Eq(oidA), "oidA roundtrip")
+	t.Assert(parsed[0].mode == 0x81EDu32, "exec mode roundtrip")
+
+	// Reject traversal path in EncodeIndex.
+	_ = t.AssertErr(EncodeIndex([
+		IndexEntry{
+			ctimeSec: 0u32
+			mtimeSec: 0u32
+			mode: 0x81A4u32
+			fileSize: 0u32
+			oid: oidA
+			flags: 0u16
+			path: "../escape"
+		},
+	]))
+}
+
+@Test
+fun TestSafeCheckoutAndGuards(t: ^testing.Test) {
+	let root = t.TempDir() + "/git-checkout-" + time.NowNanos().ToString()
+	let repoDir = root + "/repo"
+	let repo = match Repo.Init(repoDir, "main") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Repo.Init: " + e.ToString())
+			return
+		}
+	}
+	let b1 = match repo.WriteBlob(b"hello root\n") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let b2 = match repo.WriteBlob(b"nested file\n") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let subTree = match repo.WriteTree([TreeEntry{ mode: "100644"; name: "deep.txt"; oid: b2 }]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let rootTree = match repo.WriteTree([
+		TreeEntry{ mode: "100644"; name: "README.md"; oid: b1 },
+		TreeEntry{ mode: "40000"; name: "a"; oid: subTree },
+	]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let commitOid = match repo.WriteCommit(CommitObj{
+		tree: rootTree
+		parents: []
+		author: "Lin <a@b.c> 1700000000 +0000"
+		committer: "Lin <a@b.c> 1700000000 +0000"
+		message: "checkout commit\n"
+	}) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = repo.UpdateRef("refs/heads/main", commitOid)
+
+	let res = match repo.Checkout("HEAD") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Checkout failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(res.filesWritten == 2, "2 files materialized")
+	t.Assert(res.indexEntries == 2, "2 index entries written")
+	match fs.ReadText(repoDir + "/README.md") {
+		.Ok(txt) => t.Assert(txt == "hello root\n", "README.md content")
+		.Err(e) => t.Fail("read README.md: " + e.ToString())
+	}
+	match fs.ReadText(repoDir + "/a/deep.txt") {
+		.Ok(txt) => t.Assert(txt == "nested file\n", "a/deep.txt content")
+		.Err(e) => t.Fail("read a/deep.txt: " + e.ToString())
+	}
+	let idx = match repo.ReadIndex() {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("ReadIndex after checkout: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(idx.Len() == 2, "index has 2 entries after checkout")
+	t.Assert(idx[0].path == "README.md", "index entry 0")
+	t.Assert(idx[1].path == "a/deep.txt", "index entry 1")
+
+	// Verify real git ls-files accepts our generated DIRC v2 index!
+	var cmd = process.Command.New("git")
+	cmd.Arg("-C")
+	cmd.Arg(repoDir)
+	cmd.Arg("ls-files")
+	match cmd.Output() {
+		.Ok(out) => {
+			t.Assert(out.status == 0, "git ls-files exit 0")
+			t.Assert(out.stdout.Contains("README.md"), "ls-files sees README.md")
+			t.Assert(out.stdout.Contains("a/deep.txt"), "ls-files sees a/deep.txt")
+		}
+		.Err(e) => t.Fail("spawn git ls-files: " + e.ToString())
+	}
+
+	// Reject symlink tree entry (120000).
+	let linkBlob = match repo.WriteBlob(b"/etc/passwd") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let badTree = match repo.WriteTree([TreeEntry{ mode: "120000"; name: "evil"; oid: linkBlob }]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = t.AssertErr(repo.CheckoutTree(badTree, root + "/evil_out"))
+
+	// Reject gitlink tree entry (160000).
+	let submodTree = match repo.WriteTree([TreeEntry{ mode: "160000"; name: "sub"; oid: b1 }]) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = t.AssertErr(repo.CheckoutTree(submodTree, root + "/sub_out"))
+
+	// Reject real symlink component on disk pointing outside targetDir.
+	let linkRoot = root + "/sym_target"
+	let outside = root + "/outside"
+	_ = fs.EnsureDir(linkRoot)
+	_ = fs.EnsureDir(outside)
+	var lnCmd = process.Command.New("ln")
+	lnCmd.Arg("-s")
+	lnCmd.Arg(outside)
+	lnCmd.Arg(linkRoot + "/a")
+	_ = lnCmd.Output()
+	_ = t.AssertErr(repo.CheckoutTree(rootTree, linkRoot))
+	t.Assert(!fs.Exists(outside + "/deep.txt"), "symlink escape prevented")
+}
+
+@Test
+fun TestThreeWayMergeBlobsAndTrees(t: ^testing.Test) {
+	let labels = MergeConflictLabels{ ours: "HEAD"; theirs: "feature" }
+
+	// 1. Clean non-overlapping edits auto-merge.
+	let base = b"line1\nline2\nline3\nline4\nline5\n"
+	let ours = b"line1-ours\nline2\nline3\nline4\nline5\n"
+	let theirs = b"line1\nline2\nline3\nline4\nline5-theirs\n"
+	let clean = MergeBlobs(base, ours, theirs, labels)
+	t.Assert(!clean.hasConflicts, "non-overlapping merge clean")
+	t.Assert(clean.conflictCount == 0, "0 conflicts")
+	t.Assert(
+		String.FromBytes(clean.content.AsSlice()) == "line1-ours\nline2\nline3\nline4\nline5-theirs\n",
+		"clean merged text",
+	)
+
+	// 2. Identical overlapping edits merge cleanly without markers.
+	let sameA = b"line1\nSAME\nline3\n"
+	let sameB = b"line1\nSAME\nline3\n"
+	let sameRes = MergeBlobs(b"line1\nOLD\nline3\n", sameA, sameB, labels)
+	t.Assert(!sameRes.hasConflicts, "identical overlap clean")
+	t.Assert(String.FromBytes(sameRes.content.AsSlice()) == "line1\nSAME\nline3\n", "identical overlap text")
+
+	// 3. Conflicting overlapping edit emits standard Git conflict markers.
+	let cBase = b"head\nmid\ntail\n"
+	let cOurs = b"head\nours-mid\ntail\n"
+	let cTheirs = b"head\ntheirs-mid\ntail\n"
+	let conf = MergeBlobs(cBase, cOurs, cTheirs, labels)
+	t.Assert(conf.hasConflicts, "conflict detected")
+	t.Assert(conf.conflictCount == 1, "1 conflict hunk")
+	let confText = String.FromBytes(conf.content.AsSlice())
+	let wantConf = """
+		head
+		<<<<<<< HEAD
+		ours-mid
+		=======
+		theirs-mid
+		>>>>>>> feature
+		tail
+
+		"""
+	t.Assert(confText == wantConf, "exact conflict markers")
+
+	// 4. MergeTrees: clean add/mod/del + modify/modify conflict + add/add conflict.
+	let o1 = HashObjectBytes(.Blob, b"1")
+	let o2 = HashObjectBytes(.Blob, b"2")
+	let o3 = HashObjectBytes(.Blob, b"3")
+	let o4 = HashObjectBytes(.Blob, b"4")
+	let baseMap: Map[String, ObjectId] = [:]
+	baseMap.Set("keep.txt", o1)
+	baseMap.Set("del_theirs.txt", o1)
+	baseMap.Set("mod_ours.txt", o1)
+	baseMap.Set("conflict.txt", o1)
+
+	let oursMap: Map[String, ObjectId] = [:]
+	oursMap.Set("keep.txt", o1)
+	oursMap.Set("del_theirs.txt", o1)
+	oursMap.Set("mod_ours.txt", o2)
+	oursMap.Set("conflict.txt", o2)
+	oursMap.Set("add_ours.txt", o3)
+	oursMap.Set("add_both_diff.txt", o2)
+
+	let theirsMap: Map[String, ObjectId] = [:]
+	theirsMap.Set("keep.txt", o1)
+	theirsMap.Set("mod_ours.txt", o1)
+	theirsMap.Set("conflict.txt", o3)
+	theirsMap.Set("add_theirs.txt", o4)
+	theirsMap.Set("add_both_diff.txt", o3)
+
+	let mtree = MergeTrees(baseMap, oursMap, theirsMap)
+	t.Assert(mtree.hasConflicts, "tree merge detects conflicts")
+	t.Assert(mtree.conflicts.Len() == 2, "2 conflicting paths")
+	t.Assert(mtree.conflicts[0] == "add_both_diff.txt", "conflict 0")
+	t.Assert(mtree.conflicts[1] == "conflict.txt", "conflict 1")
+	// del_theirs.txt deleted cleanly, keep/mod_ours/add_ours/add_theirs retained + 2 conflicted = 6 entries.
+	t.Assert(mtree.entries.Len() == 6, "6 merged tree entries")
+}
+
+struct MockGitHttpTransport {
+	getResponses: Map[String, HttpResponse]
+	postResponses: Map[String, HttpResponse]
+	lastPostBody: List[U8]
+}
+
+def MockGitHttpTransport: GitHttpTransport {
+	pub fun Get(var self, url: String, accept: String) -> HttpResponse ! GitError {
+		_ = accept
+		match self.getResponses.Get(url) {
+			.Some(r) => .Ok(r)
+			.None => .Err(GitError.New(.NotFound, "mock GET missing: " + url))
+		}
+	}
+
+	pub fun Post(var self, url: String, contentType: String, body: Slice[U8]) -> HttpResponse ! GitError {
+		_ = contentType
+		self.lastPostBody.Clear()
+		self.lastPostBody.AppendSlice(body)
+		match self.postResponses.Get(url) {
+			.Some(r) => .Ok(r)
+			.None => .Err(GitError.New(.NotFound, "mock POST missing: " + url))
+		}
+	}
+}
+
+fun MustPktStr(s: String, lim: GitLimits) -> List[U8] {
+	match EncodePktString(s, lim) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+}
+
+fun EncodeSideBandFrame(ch: U8, payload: Slice[U8], lim: GitLimits) -> List[U8] {
+	let buf = List[U8].WithCapacity(payload.Len() + 1)
+	buf.Push(ch)
+	buf.AppendSlice(payload)
+	match EncodePktLine(.Data(buf), lim) {
+		.Ok(b) => b
+		.Err(_) => List[U8].New()
+	}
+}
+
+@Test
+fun TestSmartHttpUploadAndReceivePackStateMachines(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+	let oid1 = HashObjectBytes(.Commit, b"c1")
+	let oid2 = HashObjectBytes(.Commit, b"c2")
+	let encPack = EncodePackV2([PackWriteItem{ objType: .Blob; data: BytesFromStr("fetched blob\n") }])
+
+	// Build upload-pack refs advertisement.
+	let upAdv = List[U8].New()
+	upAdv.AppendSlice(MustPktStr("# service=git-upload-pack\n", lim).AsSlice())
+	upAdv.AppendSlice(b"0000")
+	upAdv.AppendSlice(MustPktStr(oid1.ToHex() + " refs/heads/main\0side-band-64k multi_ack\n", lim).AsSlice())
+	upAdv.AppendSlice(b"0000")
+
+	// Build side-band-64k upload-pack response (NAK + ch2 progress + ch1 packfile + flush).
+	let upResp = List[U8].New()
+	upResp.AppendSlice(MustPktStr("NAK\n", lim).AsSlice())
+	upResp.AppendSlice(EncodeSideBandFrame(2u8, b"Counting objects: 1\n", lim).AsSlice())
+	upResp.AppendSlice(EncodeSideBandFrame(1u8, encPack.packBytes.AsSlice(), lim).AsSlice())
+	upResp.AppendSlice(b"0000")
+
+	// Build receive-pack refs advertisement.
+	let rpAdv = List[U8].New()
+	rpAdv.AppendSlice(MustPktStr("# service=git-receive-pack\n", lim).AsSlice())
+	rpAdv.AppendSlice(b"0000")
+	rpAdv.AppendSlice(MustPktStr(oid1.ToHex() + " refs/heads/main\0report-status side-band-64k\n", lim).AsSlice())
+	rpAdv.AppendSlice(b"0000")
+
+	// Build receive-pack report-status (ok + ng case).
+	let rpOk = List[U8].New()
+	rpOk.AppendSlice(MustPktStr("unpack ok\n", lim).AsSlice())
+	rpOk.AppendSlice(MustPktStr("ok refs/heads/main\n", lim).AsSlice())
+	rpOk.AppendSlice(b"0000")
+
+	let rpNgInner = List[U8].New()
+	rpNgInner.AppendSlice(MustPktStr("unpack ok\n", lim).AsSlice())
+	rpNgInner.AppendSlice(MustPktStr("ng refs/heads/main non-fast-forward\n", lim).AsSlice())
+	rpNgInner.AppendSlice(b"0000")
+	let rpNgSb = List[U8].New()
+	rpNgSb.AppendSlice(EncodeSideBandFrame(1u8, rpNgInner.AsSlice(), lim).AsSlice())
+	rpNgSb.AppendSlice(b"0000")
+
+	let base = "https://example.invalid/repo.git"
+	let gets: Map[String, HttpResponse] = [:]
+	gets.Set(base + "/info/refs?service=git-upload-pack", HttpResponse{ status: 200; contentType: ""; body: upAdv })
+	gets.Set(base + "/info/refs?service=git-receive-pack", HttpResponse{ status: 200; contentType: ""; body: rpAdv })
+
+	let posts: Map[String, HttpResponse] = [:]
+	posts.Set(base + "/git-upload-pack", HttpResponse{ status: 200; contentType: ""; body: upResp })
+	posts.Set(base + "/git-receive-pack", HttpResponse{ status: 200; contentType: ""; body: rpOk })
+
+	var mock = MockGitHttpTransport{ getResponses: gets; postResponses: posts; lastPostBody: [] }
+	var client = SmartHttpClient.New(base + "/")
+
+	// Calling FetchPack before discovery must fail.
+	_ = t.AssertErr(client.FetchPack(var mock, [oid1], [], ["side-band-64k"]))
+
+	let adv = match client.DiscoverUploadPackRefs(var mock) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("DiscoverUploadPackRefs: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(client.uploadState == .RefsDiscovered, "upload state RefsDiscovered")
+	t.Assert(adv.refs.Len() == 1, "1 advertised ref")
+
+	let fetched = match client.FetchPack(var mock, [oid1], [], ["side-band-64k"]) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FetchPack: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(client.uploadState == .PackReceived, "upload state PackReceived")
+	t.Assert(fetched.progress.Contains("Counting objects"), "side-band ch2 progress captured")
+	t.Assert(fetched.packBytes.Len() == encPack.packBytes.Len(), "side-band ch1 pack exact length")
+	t.Assert(mock.lastPostBody.Len() > 0, "upload-pack request body sent")
+
+	// Receive-pack happy path.
+	_ = t.AssertErr(client.PushPack(var mock, [], b"", []))
+	_ = match client.DiscoverReceivePackRefs(var mock) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("DiscoverReceivePackRefs: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(client.receiveState == .RefsDiscovered, "receive state RefsDiscovered")
+	let pushReport = match client.PushPack(
+		var mock,
+		[RefUpdateCommand{ oldOid: oid1; newOid: oid2; refName: "refs/heads/main" }],
+		encPack.packBytes.AsSlice(),
+		["report-status"],
+	) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PushPack: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(client.receiveState == .Completed, "receive state Completed")
+	t.Assert(pushReport.unpackOk, "unpack ok")
+	t.Assert(pushReport.statuses.Len() == 1 && pushReport.statuses[0].ok, "ref update ok")
+
+	// Side-band-64k wrapped rejection report-status.
+	let ngReport = match ParseReceivePackReport(rpNgSb.AsSlice(), lim) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseReceivePackReport ng sideband: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ngReport.unpackOk, "ng report unpack ok")
+	t.Assert(!ngReport.statuses[0].ok && ngReport.statuses[0].message == "non-fast-forward", "ng reason parsed")
+
+	// Side-band channel 3 fatal error detection.
+	let errSb = EncodeSideBandFrame(3u8, b"fatal remote error", lim)
+	let errDemux = match DemuxSideBand64k(errSb.AsSlice(), lim) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("DemuxSideBand64k ch3: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(errDemux.hasError && errDemux.errorMsg == "fatal remote error", "ch3 error captured")
+
+	// Reject bad ref name in BuildReceivePackRequest.
+	_ = t.AssertErr(BuildReceivePackRequest([RefUpdateCommand{ oldOid: oid1; newOid: oid2; refName: "refs/heads/a..b" }], b"", [], lim))
+}
