@@ -1,7 +1,5 @@
 //! Git Packfile v2 (`.pack`) and index v2 (`.idx`) codec with `OFS_DELTA` / `REF_DELTA` support.
 
-import core.bits
-import core.mem
 import std.hash
 
 const PACK_OBJ_COMMIT: I64 = 1
@@ -13,26 +11,13 @@ const PACK_OBJ_REF_DELTA: I64 = 7
 
 @NoGC
 fun ReadU32BePack(data: Slice[U8], off: I64) -> U32 {
-	// SAFETY: callers always check `data.Len() - off >= 4`.
-	let raw = fixed (data) {
-		unsafe {
-			let p = data.AsPtr() as *U8
-			mem.ReadUnaligned[U32]((p + off) as *U32)
-		}
-	}
-	bits.SwapBytes32(raw)
+	((data[off] as U32) << 24u32) | ((data[off + 1] as U32) << 16u32) |
+		((data[off + 2] as U32) << 8u32) | (data[off + 3] as U32)
 }
 
 @NoGC
 fun ReadU64BePack(data: Slice[U8], off: I64) -> U64 {
-	// SAFETY: callers always check `data.Len() - off >= 8`.
-	let raw = fixed (data) {
-		unsafe {
-			let p = data.AsPtr() as *U8
-			mem.ReadUnaligned[U64]((p + off) as *U64)
-		}
-	}
-	bits.SwapBytes64(raw)
+	((ReadU32BePack(data, off) as U64) << 32u64) | (ReadU32BePack(data, off + 4) as U64)
 }
 
 fun PushU32BePack(out: List[U8], v: U32) {

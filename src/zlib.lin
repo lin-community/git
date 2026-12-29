@@ -5,7 +5,6 @@
 //! incremental `maxOutput` anti-bomb limits, and returns `(output, bytesConsumed)`.
 
 import core.bits
-import core.mem
 
 /// Result of decoding a zlib stream from the prefix of a buffer.
 pub struct ZlibDecoded {
@@ -515,13 +514,10 @@ pub fun ZlibDecompressPrefix(data: Slice[U8], start: I64, maxOutput: I64) -> Zli
 	if r.end - r.pos < 4 {
 		return .Err(GitError.New(.Corrupt, "zlib: missing Adler-32 trailer"))
 	}
-	let expectedRaw = fixed (data) {
-		unsafe {
-			let p = data.AsPtr() as *U8
-			mem.ReadUnaligned[U32]((p + r.pos) as *U32)
-		}
+	let expected = match bits.ReadU32BE(data, r.pos) {
+		.Some(v) => v
+		.None => return .Err(GitError.New(.Corrupt, "zlib: missing Adler-32 trailer"))
 	}
-	let expected = bits.SwapBytes32(expectedRaw)
 	let actual = Adler32(out.AsSlice())
 	if actual != expected {
 		return .Err(GitError.New(.Corrupt, "zlib: Adler-32 checksum mismatch"))

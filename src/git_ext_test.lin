@@ -472,3 +472,136 @@ fun TestSmartHttpUploadAndReceivePackStateMachines(t: ^testing.Test) {
 	// Reject bad ref name in BuildReceivePackRequest.
 	_ = t.AssertErr(BuildReceivePackRequest([RefUpdateCommand{ oldOid: oid1; newOid: oid2; refName: "refs/heads/a..b" }], b"", [], lim))
 }
+
+@Test
+fun TestMalformedPackfileIdxDeltaAndZlibFailClosed(t: ^testing.Test) {
+	let lim = GitLimits.Default()
+
+	// 1. ValidatePackFile: truncated, bad magic, bad version, corrupt SHA-1 trailer.
+	_ = t.AssertErr(ValidatePackFile(b"PACK"))
+	let badMagic = List[U8].WithCapacity(32)
+	badMagic.AppendSlice(b"NOPE")
+	var i: I64 = 0
+	for i < 28 {
+		badMagic.Push(0u8)
+		i += 1
+	}
+	_ = t.AssertErr(ValidatePackFile(badMagic.AsSlice()))
+
+	let packBlob: List[U8] = []
+	packBlob.AppendSlice(b"hello-pack")
+	let validPack = EncodePackV2([PackWriteItem{ objType: .Blob; data: packBlob }])
+	_ = t.AssertOk(ValidatePackFile(validPack.packBytes.AsSlice()))
+	let validIdx = t.AssertOk(PackIndex.Parse(validPack.idxBytes.AsSlice(), lim))
+	t.Equal(validIdx.count, 1)
+
+	// Flip 1 bit in pack SHA-1 trailer -> Corrupt.
+	let corruptPack = List[U8].WithCapacity(validPack.packBytes.Len())
+	corruptPack.AppendSlice(validPack.packBytes.AsSlice())
+	corruptPack[corruptPack.Len() - 1] = corruptPack[corruptPack.Len() - 1] ^ 0x01u8
+	match ValidatePackFile(corruptPack.AsSlice()) {
+		.Err(e) => t.Equal(e.kind, .Corrupt)
+		.Ok(_) => t.Fail("expected Corrupt for bad PACK SHA-1 trailer")
+	}
+
+	// Flip 1 bit in .idx SHA-1 trailer -> Corrupt.
+	let corruptIdx = List[U8].WithCapacity(validPack.idxBytes.Len())
+	corruptIdx.AppendSlice(validPack.idxBytes.AsSlice())
+	corruptIdx[corruptIdx.Len() - 1] = corruptIdx[corruptIdx.Len() - 1] ^ 0x80u8
+	match PackIndex.Parse(corruptIdx.AsSlice(), lim) {
+		.Err(e) => t.Equal(e.kind, .Corrupt)
+		.Ok(_) => t.Fail("expected Corrupt for bad .idx SHA-1 trailer")
+	}
+
+	// Truncated .idx (< 1072 bytes) -> InvalidPack.
+	match PackIndex.Parse(validPack.idxBytes.AsSlice()[0..100], lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for short .idx")
+	}
+
+	// Non-monotonic fanout table in .idx with valid SHA-1 trailer -> InvalidPack.
+	let badFanout = List[U8].WithCapacity(validPack.idxBytes.Len())
+	badFanout.AppendSlice(validPack.idxBytes.AsSlice()[0..validPack.idxBytes.Len() - 20])
+	// Set fanout[0] = 5 while fanout[1] = 0 (or smaller).
+	badFanout[8] = 0u8
+	badFanout[9] = 0u8
+	badFanout[10] = 0u8
+	badFanout[11] = 5u8
+	badFanout[12] = 0u8
+	badFanout[13] = 0u8
+	badFanout[14] = 0u8
+	badFanout[15] = 0u8
+	let badFanoutSum = Sha1Sum(badFanout.AsSlice())
+	badFanout.AppendSlice(badFanoutSum.AsSlice())
+	match PackIndex.Parse(badFanout.AsSlice(), lim) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for non-monotonic fanout")
+	}
+
+	// 2. ApplyDelta malformed inputs: source mismatch, target > maxOutput, opcode 0, OOB copy, truncated insert.
+	let base = b"abcdef"
+	// srcSize=5 (!= 6), dstSize=6
+	let badSrcDelta: List[U8] = [5u8, 6u8, 0x80u8]
+	match ApplyDelta(base, badSrcDelta.AsSlice(), 64) {
+		.Err(e) => t.Equal(e.kind, .Corrupt)
+		.Ok(_) => t.Fail("expected Corrupt for delta srcSize mismatch")
+	}
+	// srcSize=6, dstSize=100 > maxOutput=16
+	let bigDstDelta: List[U8] = [6u8, 100u8]
+	match ApplyDelta(base, bigDstDelta.AsSlice(), 16) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for delta dstSize > maxOutput")
+	}
+	// Reserved opcode 0x00
+	let opZeroDelta: List[U8] = [6u8, 1u8, 0x00u8]
+	match ApplyDelta(base, opZeroDelta.AsSlice(), 64) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for delta opcode 0")
+	}
+	// Copy out of base bounds (off=4, size=4 on 6-byte base)
+	let oobCopyDelta: List[U8] = [6u8, 4u8, 0x91u8, 4u8, 4u8]
+	match ApplyDelta(base, oobCopyDelta.AsSlice(), 64) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for delta OOB copy")
+	}
+	// Truncated insert (claims 5 bytes, only 2 present)
+	let truncInsDelta: List[U8] = [6u8, 5u8, 5u8, b'a', b'b']
+	match ApplyDelta(base, truncInsDelta.AsSlice(), 64) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for truncated delta insert")
+	}
+
+	// 3. ReadPackObjectAt out-of-bounds offset & maxDeltaDepth exceeded.
+	match ReadPackObjectAt(validPack.packBytes.AsSlice(), validIdx, 4, lim, 0) {
+		.Err(e) => t.Equal(e.kind, .InvalidPack)
+		.Ok(_) => t.Fail("expected InvalidPack for offset inside PACK header")
+	}
+	match ReadPackObjectAt(validPack.packBytes.AsSlice(), validIdx, 12, lim, lim.maxDeltaDepth + 1) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded when depth > maxDeltaDepth")
+	}
+
+	// 4. Zlib Adler-32 mismatch, trailing garbage, and maxOutput cap.
+	let zOk = ZlibCompress(b"0123456789abcdef0123456789abcdef")
+	match ZlibDecompress(zOk.AsSlice(), 8) {
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+		.Ok(_) => t.Fail("expected LimitExceeded for zlib maxOutput cap")
+	}
+	let zBadAdler = List[U8].WithCapacity(zOk.Len())
+	zBadAdler.AppendSlice(zOk.AsSlice())
+	zBadAdler[zBadAdler.Len() - 1] = zBadAdler[zBadAdler.Len() - 1] ^ 0xFFu8
+	match ZlibDecompress(zBadAdler.AsSlice(), 1024) {
+		.Err(e) => t.Equal(e.kind, .Corrupt)
+		.Ok(_) => t.Fail("expected Corrupt for zlib Adler-32 mismatch")
+	}
+	let zTrail = List[U8].WithCapacity(zOk.Len() + 1)
+	zTrail.AppendSlice(zOk.AsSlice())
+	zTrail.Push(0x42u8)
+	match ZlibDecompress(zTrail.AsSlice(), 1024) {
+		.Err(e) => t.Equal(e.kind, .Corrupt)
+		.Ok(_) => t.Fail("expected Corrupt for trailing bytes after zlib stream")
+	}
+
+	// 5. DIRC index malformed inputs.
+	_ = t.AssertErr(ParseIndex(b"DIRC", lim))
+}
