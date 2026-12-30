@@ -11,6 +11,18 @@ fun BytesFromStr(s: String) -> List[U8] {
 	out
 }
 
+fun ToWinSlashes(path: String) -> String {
+	let bs = path.Bytes()
+	let out = List[U8].WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		out.Push(if b == b'/' { b'\\' } else { b })
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
 @Test
 fun TestEncodeParseIndexRoundTrip(t: ^testing.Test) {
 	let lim = GitLimits.Default()
@@ -207,16 +219,29 @@ fun TestSafeCheckoutAndGuards(t: ^testing.Test) {
 	}
 	_ = t.AssertErr(repo.CheckoutTree(submodTree, root + "/sub_out"))
 
-	// Reject real symlink component on disk pointing outside targetDir.
+	// Reject real symlink (or Windows NTFS directory junction) component on disk pointing outside targetDir.
 	let linkRoot = root + "/sym_target"
 	let outside = root + "/outside"
 	_ = fs.EnsureDir(linkRoot)
 	_ = fs.EnsureDir(outside)
-	var lnCmd = process.Command.New("ln")
-	lnCmd.Arg("-s")
-	lnCmd.Arg(outside)
-	lnCmd.Arg(linkRoot + "/a")
-	_ = lnCmd.Output()
+	let linkPath = linkRoot + "/a"
+	var linkCreated = false
+	if BuildTarget.OS == .Windows {
+		var mkCmd = process.Command.New("cmd")
+		mkCmd.Args(["/c", "mklink", "/J", ToWinSlashes(linkPath), ToWinSlashes(outside)])
+		if let .Ok(o) = mkCmd.Output() {
+			linkCreated = o.status == 0
+		}
+	} else if BuildTarget.IS_UNIX {
+		var lnCmd = process.Command.New("ln")
+		lnCmd.Args(["-s", outside, linkPath])
+		if let .Ok(o) = lnCmd.Output() {
+			linkCreated = o.status == 0
+		}
+	}
+	t.Assert(linkCreated, "create test symlink/junction on host OS")
+	let lsm = t.AssertOk(fs.Lstat(linkPath))
+	t.Assert(lsm.isSymlink, "Lstat must identify symlink/junction before CheckoutTree")
 	_ = t.AssertErr(repo.CheckoutTree(rootTree, linkRoot))
 	t.Assert(!fs.Exists(outside + "/deep.txt"), "symlink escape prevented")
 }
