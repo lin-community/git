@@ -3,6 +3,8 @@
 import core.bits
 import core.mem
 
+const SHA1_IS_LE: Bool = BuildTarget.ARCH == .AArch64 || BuildTarget.ARCH == .X86_64 || BuildTarget.ARCH == .Wasm32
+
 /// Streaming SHA-1 hasher (64-byte block buffer, big-endian 64-bit length trailer).
 pub struct Sha1 {
 	h0: U32
@@ -17,18 +19,6 @@ pub struct Sha1 {
 
 @NoGC
 @Inline
-fun Rotl32(x: U32, n: U32) -> U32 {
-	(x << n) | (x >> (32u32 - n))
-}
-
-@NoGC
-@Inline
-fun ReadU32BeArr(b: Array[U8, 64], off: I64) -> U32 {
-	((b[off] as U32) << 24u32) | ((b[off + 1] as U32) << 16u32) | ((b[off + 2] as U32) << 8u32) | (b[off + 3] as U32)
-}
-
-@NoGC
-@Inline
 fun WriteU32BeArr20(var out: Array[U8, 20], off: I64, v: U32) {
 	out[off] = ((v >> 24u32) & 0xFFu32) as U8
 	out[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
@@ -36,110 +26,130 @@ fun WriteU32BeArr20(var out: Array[U8, 20], off: I64, v: U32) {
 	out[off + 3] = (v & 0xFFu32) as U8
 }
 
+/// Compresses `numBlocks` contiguous 64-byte blocks starting at `base` into `st`.
+/// Uses a single uninitialized 80-word schedule buffer, aligned `*U32` + `SwapBytes32` loads,
+/// and 5-round unrolled branch-free phases (zero register rotation moves, low register pressure).
 @NoGC
-fun CompressBlock(st: ^Sha1, blk: Array[U8, 64]) {
-	var w = Array[U32, 80].Zero()
-	var i: I64 = 0
-	for i < 16 {
-		w[i] = ReadU32BeArr(blk, i * 4)
-		i += 1
-	}
-	for i < 80 {
-		w[i] = Rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u32)
-		i += 1
-	}
-	var a = st.h0
-	var b = st.h1
-	var c = st.h2
-	var d = st.h3
-	var e = st.h4
-	i = 0
-	for i < 80 {
-		var f: U32 = 0u32
-		var k: U32 = 0u32
-		if i < 20 {
-			f = (b & c) | (~b & d)
-			k = 0x5A827999u32
-		} else if i < 40 {
-			f = b ^ c ^ d
-			k = 0x6ED9EBA1u32
-		} else if i < 60 {
-			f = (b & c) | (b & d) | (c & d)
-			k = 0x8F1BBCDCu32
-		} else {
-			f = b ^ c ^ d
-			k = 0xCA62C1D6u32
+fun CompressBlocksPtr(st: ^Sha1, base: *U8, numBlocks: I64) {
+	// SAFETY: `w[0..16)` is populated from each 64-byte block before `w[16..80)` or round reads occur.
+	let w = unsafe { mem.Uninit[Array[U32, 80]]() }
+	// SAFETY: caller guarantees `base` points to `numBlocks * 64` readable bytes; `*U32` loads require LE + 4B alignment.
+	unsafe {
+		let wp = w.AsPtr()
+		let aligned4 = SHA1_IS_LE && ((base as USize) & (3 as USize)) == 0 as USize
+		var cur = base
+		var rem = numBlocks
+		for rem > 0 {
+			if aligned4 {
+				let p32 = cur as *U32
+				var i: I64 = 0
+				for i < 16 {
+					*(wp + i) = bits.SwapBytes32(*(p32 + i))
+					*(wp + i + 1) = bits.SwapBytes32(*(p32 + i + 1))
+					*(wp + i + 2) = bits.SwapBytes32(*(p32 + i + 2))
+					*(wp + i + 3) = bits.SwapBytes32(*(p32 + i + 3))
+					i += 4
+				}
+			} else {
+				var i: I64 = 0
+				var p = cur
+				for i < 16 {
+					*(wp + i) = ((p[0] as U32) << 24u32) | ((p[1] as U32) << 16u32) | ((p[2] as U32) << 8u32) | (p[3] as U32)
+					p = p + 4
+					i += 1
+				}
+			}
+			var i: I64 = 16
+			for i < 80 {
+				let t0 = *(wp + i - 3) ^ *(wp + i - 8) ^ *(wp + i - 14) ^ *(wp + i - 16)
+				*(wp + i) = (t0 << 1u32) | (t0 >> 31u32)
+				let t1 = *(wp + i - 2) ^ *(wp + i - 7) ^ *(wp + i - 13) ^ *(wp + i - 15)
+				*(wp + i + 1) = (t1 << 1u32) | (t1 >> 31u32)
+				let t2 = *(wp + i - 1) ^ *(wp + i - 6) ^ *(wp + i - 12) ^ *(wp + i - 14)
+				*(wp + i + 2) = (t2 << 1u32) | (t2 >> 31u32)
+				let t3 = *(wp + i) ^ *(wp + i - 5) ^ *(wp + i - 11) ^ *(wp + i - 13)
+				*(wp + i + 3) = (t3 << 1u32) | (t3 >> 31u32)
+				i += 4
+			}
+
+			var a = st.h0
+			var b = st.h1
+			var c = st.h2
+			var d = st.h3
+			var e = st.h4
+
+			i = 0
+			for i < 20 {
+				e = ((a << 5u32) | (a >> 27u32)) + ((b & (c ^ d)) ^ d) + e + 0x5A827999u32 + *(wp + i)
+				b = (b << 30u32) | (b >> 2u32)
+				d = ((e << 5u32) | (e >> 27u32)) + ((a & (b ^ c)) ^ c) + d + 0x5A827999u32 + *(wp + i + 1)
+				a = (a << 30u32) | (a >> 2u32)
+				c = ((d << 5u32) | (d >> 27u32)) + ((e & (a ^ b)) ^ b) + c + 0x5A827999u32 + *(wp + i + 2)
+				e = (e << 30u32) | (e >> 2u32)
+				b = ((c << 5u32) | (c >> 27u32)) + ((d & (e ^ a)) ^ a) + b + 0x5A827999u32 + *(wp + i + 3)
+				d = (d << 30u32) | (d >> 2u32)
+				a = ((b << 5u32) | (b >> 27u32)) + ((c & (d ^ e)) ^ e) + a + 0x5A827999u32 + *(wp + i + 4)
+				c = (c << 30u32) | (c >> 2u32)
+				i += 5
+			}
+			for i < 40 {
+				e = ((a << 5u32) | (a >> 27u32)) + (b ^ c ^ d) + e + 0x6ED9EBA1u32 + *(wp + i)
+				b = (b << 30u32) | (b >> 2u32)
+				d = ((e << 5u32) | (e >> 27u32)) + (a ^ b ^ c) + d + 0x6ED9EBA1u32 + *(wp + i + 1)
+				a = (a << 30u32) | (a >> 2u32)
+				c = ((d << 5u32) | (d >> 27u32)) + (e ^ a ^ b) + c + 0x6ED9EBA1u32 + *(wp + i + 2)
+				e = (e << 30u32) | (e >> 2u32)
+				b = ((c << 5u32) | (c >> 27u32)) + (d ^ e ^ a) + b + 0x6ED9EBA1u32 + *(wp + i + 3)
+				d = (d << 30u32) | (d >> 2u32)
+				a = ((b << 5u32) | (b >> 27u32)) + (c ^ d ^ e) + a + 0x6ED9EBA1u32 + *(wp + i + 4)
+				c = (c << 30u32) | (c >> 2u32)
+				i += 5
+			}
+			for i < 60 {
+				e = ((a << 5u32) | (a >> 27u32)) + ((b & c) | (d & (b | c))) + e + 0x8F1BBCDCu32 + *(wp + i)
+				b = (b << 30u32) | (b >> 2u32)
+				d = ((e << 5u32) | (e >> 27u32)) + ((a & b) | (c & (a | b))) + d + 0x8F1BBCDCu32 + *(wp + i + 1)
+				a = (a << 30u32) | (a >> 2u32)
+				c = ((d << 5u32) | (d >> 27u32)) + ((e & a) | (b & (e | a))) + c + 0x8F1BBCDCu32 + *(wp + i + 2)
+				e = (e << 30u32) | (e >> 2u32)
+				b = ((c << 5u32) | (c >> 27u32)) + ((d & e) | (a & (d | e))) + b + 0x8F1BBCDCu32 + *(wp + i + 3)
+				d = (d << 30u32) | (d >> 2u32)
+				a = ((b << 5u32) | (b >> 27u32)) + ((c & d) | (e & (c | d))) + a + 0x8F1BBCDCu32 + *(wp + i + 4)
+				c = (c << 30u32) | (c >> 2u32)
+				i += 5
+			}
+			for i < 80 {
+				e = ((a << 5u32) | (a >> 27u32)) + (b ^ c ^ d) + e + 0xCA62C1D6u32 + *(wp + i)
+				b = (b << 30u32) | (b >> 2u32)
+				d = ((e << 5u32) | (e >> 27u32)) + (a ^ b ^ c) + d + 0xCA62C1D6u32 + *(wp + i + 1)
+				a = (a << 30u32) | (a >> 2u32)
+				c = ((d << 5u32) | (d >> 27u32)) + (e ^ a ^ b) + c + 0xCA62C1D6u32 + *(wp + i + 2)
+				e = (e << 30u32) | (e >> 2u32)
+				b = ((c << 5u32) | (c >> 27u32)) + (d ^ e ^ a) + b + 0xCA62C1D6u32 + *(wp + i + 3)
+				d = (d << 30u32) | (d >> 2u32)
+				a = ((b << 5u32) | (b >> 27u32)) + (c ^ d ^ e) + a + 0xCA62C1D6u32 + *(wp + i + 4)
+				c = (c << 30u32) | (c >> 2u32)
+				i += 5
+			}
+
+			st.h0 = st.h0 + a
+			st.h1 = st.h1 + b
+			st.h2 = st.h2 + c
+			st.h3 = st.h3 + d
+			st.h4 = st.h4 + e
+			cur = cur + 64
+			rem -= 1
 		}
-		let temp = Rotl32(a, 5u32) + f + e + k + w[i]
-		e = d
-		d = c
-		c = Rotl32(b, 30u32)
-		b = a
-		a = temp
-		i += 1
 	}
-	st.h0 = st.h0 + a
-	st.h1 = st.h1 + b
-	st.h2 = st.h2 + c
-	st.h3 = st.h3 + d
-	st.h4 = st.h4 + e
 }
 
 @NoGC
-fun CompressSliceBlock(st: ^Sha1, data: Slice[U8], off: I64) {
-	var w = Array[U32, 80].Zero()
-	// SAFETY: caller guarantees `data.Len() - off >= 64`.
-	fixed (data) {
-		unsafe {
-			let p = data.AsPtr() as *U8
-			var i: I64 = 0
-			for i < 16 {
-				let raw = mem.ReadUnaligned[U32]((p + off + i * 4) as *U32)
-				w[i] = bits.SwapBytes32(raw)
-				i += 1
-			}
-		}
+fun CompressSelfBlock(st: ^Sha1) {
+	let blk = st.block
+	// SAFETY: `blk` is a local 64-byte stack array valid for 1 block in `CompressBlocksPtr`.
+	unsafe {
+		CompressBlocksPtr(st, blk.AsPtr(), 1)
 	}
-	var i: I64 = 16
-	for i < 80 {
-		w[i] = Rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1u32)
-		i += 1
-	}
-	var a = st.h0
-	var b = st.h1
-	var c = st.h2
-	var d = st.h3
-	var e = st.h4
-	i = 0
-	for i < 80 {
-		var f: U32 = 0u32
-		var k: U32 = 0u32
-		if i < 20 {
-			f = (b & c) | (~b & d)
-			k = 0x5A827999u32
-		} else if i < 40 {
-			f = b ^ c ^ d
-			k = 0x6ED9EBA1u32
-		} else if i < 60 {
-			f = (b & c) | (b & d) | (c & d)
-			k = 0x8F1BBCDCu32
-		} else {
-			f = b ^ c ^ d
-			k = 0xCA62C1D6u32
-		}
-		let temp = Rotl32(a, 5u32) + f + e + k + w[i]
-		e = d
-		d = c
-		c = Rotl32(b, 30u32)
-		b = a
-		a = temp
-		i += 1
-	}
-	st.h0 = st.h0 + a
-	st.h1 = st.h1 + b
-	st.h2 = st.h2 + c
-	st.h3 = st.h3 + d
-	st.h4 = st.h4 + e
 }
 
 def Sha1 {
@@ -174,13 +184,19 @@ def Sha1 {
 			self.blockLen += take
 			pos += take
 			if self.blockLen == 64 {
-				CompressBlock(self, self.block)
+				CompressSelfBlock(self)
 				self.blockLen = 0
 			}
 		}
-		for n - pos >= 64 {
-			CompressSliceBlock(self, data, pos)
-			pos += 64
+		let blocks = (n - pos) >> 6
+		if blocks > 0 {
+			fixed (data) {
+				// SAFETY: `data` is pinned and `pos + blocks * 64 <= n` guarantees readable memory.
+				unsafe {
+					CompressBlocksPtr(self, data.AsPtr() + pos, blocks)
+				}
+			}
+			pos += blocks << 6
 		}
 		for pos < n {
 			self.block[self.blockLen] = data[pos]
@@ -198,20 +214,22 @@ def Sha1 {
 				self.block[self.blockLen] = 0u8
 				self.blockLen += 1
 			}
-			CompressBlock(self, self.block)
+			CompressSelfBlock(self)
 			self.blockLen = 0
 		}
 		for self.blockLen < 56 {
 			self.block[self.blockLen] = 0u8
 			self.blockLen += 1
 		}
-		var i: I64 = 0
-		for i < 8 {
-			let shift = ((7 - i) * 8) as U64
-			self.block[56 + i] = ((bitLen >> shift) & 0xFFu64) as U8
-			i += 1
-		}
-		CompressBlock(self, self.block)
+		self.block[56] = ((bitLen >> 56u64) & 0xFFu64) as U8
+		self.block[57] = ((bitLen >> 48u64) & 0xFFu64) as U8
+		self.block[58] = ((bitLen >> 40u64) & 0xFFu64) as U8
+		self.block[59] = ((bitLen >> 32u64) & 0xFFu64) as U8
+		self.block[60] = ((bitLen >> 24u64) & 0xFFu64) as U8
+		self.block[61] = ((bitLen >> 16u64) & 0xFFu64) as U8
+		self.block[62] = ((bitLen >> 8u64) & 0xFFu64) as U8
+		self.block[63] = (bitLen & 0xFFu64) as U8
+		CompressSelfBlock(self)
 		var out = Array[U8, 20].Zero()
 		WriteU32BeArr20(var out, 0, self.h0)
 		WriteU32BeArr20(var out, 4, self.h1)
@@ -236,14 +254,18 @@ pub fun Sha1Sum(data: Slice[U8]) -> Array[U8, 20] {
 /// Computes the Git SHA-1 object ID for `<type> <size>\0<data>`.
 pub fun HashObjectBytes(objType: ObjectType, data: Slice[U8]) -> ObjectId {
 	var h = Sha1.New()
-	h.Update(objType.Name().Bytes())
-	h.Update(b" ")
-	var numBuf = Array[U8, 20].Zero()
+	let nameBytes = objType.Name().Bytes()
+	var pos: I64 = 0
+	for pos < nameBytes.Len() {
+		h.block[pos] = nameBytes[pos]
+		pos += 1
+	}
+	h.block[pos] = b' '
+	pos += 1
 	var n = data.Len()
-	var count: I64 = 0
 	if n == 0 {
-		numBuf[0] = b'0'
-		count = 1
+		h.block[pos] = b'0'
+		pos += 1
 	} else {
 		var rev = Array[U8, 20].Zero()
 		var r: I64 = 0
@@ -254,12 +276,14 @@ pub fun HashObjectBytes(objType: ObjectType, data: Slice[U8]) -> ObjectId {
 		}
 		for r > 0 {
 			r -= 1
-			numBuf[count] = rev[r]
-			count += 1
+			h.block[pos] = rev[r]
+			pos += 1
 		}
 	}
-	h.Update(numBuf.AsSlice()[0..count])
-	h.Update(b"\0")
+	h.block[pos] = 0u8
+	pos += 1
+	h.blockLen = pos
+	h.totalLen = pos as U64
 	h.Update(data)
 	h.FinalizeOid()
 }

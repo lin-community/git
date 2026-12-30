@@ -9,12 +9,14 @@ const PACK_OBJ_TAG: I64 = 4
 const PACK_OBJ_OFS_DELTA: I64 = 6
 const PACK_OBJ_REF_DELTA: I64 = 7
 
+@Inline
 @NoGC
 fun ReadU32BePack(data: Slice[U8], off: I64) -> U32 {
 	((data[off] as U32) << 24u32) | ((data[off + 1] as U32) << 16u32) |
 		((data[off + 2] as U32) << 8u32) | (data[off + 3] as U32)
 }
 
+@Inline
 @NoGC
 fun ReadU64BePack(data: Slice[U8], off: I64) -> U64 {
 	((ReadU32BePack(data, off) as U64) << 32u64) | (ReadU32BePack(data, off + 4) as U64)
@@ -126,6 +128,7 @@ def PackIndex {
 	}
 
 	/// Looks up `oid` using the 256-entry fanout table + binary search, returning its `.pack` byte offset.
+	@Inline
 	pub fun FindOffset(self, oid: ObjectId) -> ?I64 {
 		if self.count == 0 {
 			return .None
@@ -138,8 +141,19 @@ def PackIndex {
 		}
 		var hi: I64 = self.fanout[bucket]
 		for lo < hi {
-			let mid = lo + (hi - lo) / 2
-			let cmp = self.oids[mid].Compare(oid)
+			let mid = (lo + hi) >> 1
+			let cand = self.oids[mid]
+			var cmp: I64 = 0
+			var k: I64 = 1
+			for k < 20 {
+				let a = cand.bytes[k] as I64
+				let b = oid.bytes[k] as I64
+				if a != b {
+					cmp = if a < b { -1 } else { 1 }
+					break
+				}
+				k += 1
+			}
 			if cmp == 0 {
 				return .Some(self.offsets[mid])
 			}
@@ -153,6 +167,7 @@ def PackIndex {
 	}
 }
 
+@Inline
 fun ReadDeltaVarint(data: Slice[U8], var pos: I64) -> I64 ! GitError {
 	var result: I64 = 0
 	var shift: I64 = 0

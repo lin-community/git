@@ -26,6 +26,17 @@ pub fun Adler32(data: Slice[U8]) -> U32 {
 		if end > n {
 			end = n
 		}
+		for i + 4 <= end {
+			s1 = s1 + data[i] as U32
+			s2 = s2 + s1
+			s1 = s1 + data[i + 1] as U32
+			s2 = s2 + s1
+			s1 = s1 + data[i + 2] as U32
+			s2 = s2 + s1
+			s1 = s1 + data[i + 3] as U32
+			s2 = s2 + s1
+			i += 4
+		}
 		for i < end {
 			s1 = s1 + data[i] as U32
 			s2 = s2 + s1
@@ -116,6 +127,7 @@ def BitReader {
 		}
 	}
 
+	@Inline
 	fun Ensure(var self, n: I64) {
 		for self.bitCount < n && self.pos < self.end {
 			self.bitBuf = self.bitBuf | ((self.data[self.pos] as U64) << (self.bitCount as U64))
@@ -124,6 +136,7 @@ def BitReader {
 		}
 	}
 
+	@Inline
 	fun ReadBits(var self, n: I64) -> I64 ! GitError {
 		if n == 0 {
 			return .Ok(0)
@@ -396,6 +409,39 @@ pub fun ZlibDecompressPrefix(data: Slice[U8], start: I64, maxOutput: I64) -> Zli
 	}
 	if (flg & 0x20) != 0 {
 		return .Err(GitError.New(.Corrupt, "zlib: FDICT preset dictionary unsupported"))
+	}
+	// Fast path for single final stored block (BFINAL=1, BTYPE=00, padding bits=0 -> byte 0x01).
+	if n - start >= 11 && data[start + 2] == 0x01u8 {
+		let p = start + 3
+		let blockLen = (data[p] as I64) | ((data[p + 1] as I64) << 8)
+		let blockNlen = (data[p + 2] as I64) | ((data[p + 3] as I64) << 8)
+		if (blockLen ^ 0xFFFF) != blockNlen {
+			return .Err(GitError.New(.Corrupt, "zlib: stored block LEN/NLEN mismatch"))
+		}
+		let payloadStart = p + 4
+		if n - payloadStart < blockLen {
+			return .Err(GitError.New(.Corrupt, "zlib: truncated stored block payload"))
+		}
+		if blockLen > maxOutput {
+			return .Err(GitError.New(.LimitExceeded, "zlib: decompressed output exceeds maxOutput"))
+		}
+		let trailerOff = payloadStart + blockLen
+		if n - trailerOff < 4 {
+			return .Err(GitError.New(.Corrupt, "zlib: missing Adler-32 trailer"))
+		}
+		let expected = match bits.ReadU32BE(data, trailerOff) {
+			.Some(v) => v
+			.None => return .Err(GitError.New(.Corrupt, "zlib: missing Adler-32 trailer"))
+		}
+		let payload = data[payloadStart..trailerOff]
+		if Adler32(payload) != expected {
+			return .Err(GitError.New(.Corrupt, "zlib: Adler-32 checksum mismatch"))
+		}
+		let out = List[U8].WithCapacity(blockLen)
+		if blockLen > 0 {
+			out.AppendSlice(payload)
+		}
+		return .Ok(ZlibDecoded{ data: out; consumed: trailerOff + 4 - start })
 	}
 	var r = BitReader.New(data, start + 2)
 	var initCap = (n - start) * 2

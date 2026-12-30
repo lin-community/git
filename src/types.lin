@@ -168,16 +168,15 @@ def ObjectId {
 		true
 	}
 
+	@Inline
+	@NoGC
 	pub fun Compare(self, other: ObjectId) -> I64 {
 		var i: I64 = 0
 		for i < 20 {
 			let a = self.bytes[i] as I64
 			let b = other.bytes[i] as I64
-			if a < b {
-				return -1
-			}
-			if a > b {
-				return 1
+			if a != b {
+				return if a < b { -1 } else { 1 }
 			}
 			i += 1
 		}
@@ -186,8 +185,17 @@ def ObjectId {
 }
 
 def ObjectId: Eq {
+	@Inline
+	@NoGC
 	pub fun Eq(self, other: ObjectId) -> Bool {
-		self.Compare(other) == 0
+		var i: I64 = 0
+		for i < 20 {
+			if self.bytes[i] != other.bytes[i] {
+				return false
+			}
+			i += 1
+		}
+		true
 	}
 }
 

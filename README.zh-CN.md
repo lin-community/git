@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-"lin-community/git" = "0.1.0"
+"lin-community/git" = "0.1.2"
 ```
 
 ## 核心能力
@@ -26,6 +26,20 @@
 - **三方合并（`src/merge.lin`）**：行级 `MergeBlobs` 生成标准 `<<<<<<<` / `>>>>>>>` 冲突标记（`MergeConflictLabels`、`MergeBlobResult`），以及扁平树三方合并 `MergeTrees`（`MergedTreeEntry`、`MergeTreeResult`）。
 - **Smart HTTP `pkt-line` 与协议状态机（`src/pktline.lin`、`src/transport.lin`）**：`EncodePktLine`/`DecodePktLines`、`DemuxSideBand64k`、`ParseUploadPackRefs`、`BuildUploadPackRequest`、`ParseUploadPackResponse`、`ParseReceivePackRefs`、`BuildReceivePackRequest`、`ParseReceivePackReport`，以及基于可插拔 `GitHttpTransport` trait 的 `SmartHttpClient`（`UploadPackState`/`ReceivePackState`：`DiscoverUploadPackRefs`、`FetchPack`、`DiscoverReceivePackRefs`、`PushPack`）。
 - **路径与引用安全防卫**：严格拒绝 `..`、绝对路径、NUL/控制字节、反斜杠、冒号、`.git`/`GIT~1`（大小写不敏感）、`@{` 与 `.lock` 后缀。
+
+## 性能基线（`0.1.1` → `0.1.2`）
+
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`）下执行 `lin bench --opt speed --samples 5 --time 200ms .` 实测：
+
+| 基准测试 | `0.1.1` 中位数（吞吐量 / 分配） | `0.1.2` 中位数（吞吐量 / 分配） | 提速比 |
+| :--- | ---: | ---: | ---: |
+| `BenchSha1ObjectHash4KB` | `33.1 us`（`118.1 MB/s`，`0 B / 0`） | **`17.9 us`**（**`218.4 MB/s`**，`0 B / 0`） | **1.85×** |
+| `BenchLooseObjectRoundTrip` | `22.0 us`（`44.4 MB/s`，`6.4 KB / 9`） | **`12.1 us`**（**`80.8 MB/s`**，`5.0 KB / 8`） | **1.82×** |
+| `BenchPktLineEncodeDecode` | `1.1 us`（`54.4 MB/s`，`447 B / 8`） | **`748.7 ns`**（**`76.4 MB/s`**，`289 B / 6`） | **1.47×** |
+| `BenchPackDeltaDecode` | `387.5 ns`（`2.47 GB/s`，`1.3 KB / 2`） | **`358.3 ns`**（**`2.67 GB/s`**，`1.3 KB / 2`） | **1.08×** |
+| `BenchPackIdxBinarySearch` | `6.6 us`（`0 B / 0`） | **`6.2 us`**（`0 B / 0`） | **1.06×** |
+
+*说明*：`0.1.2` 引入 5 轮展开无分支 SHA-1 块压缩（外提 `mem.Uninit` 消息表 + 对齐 `*U32`/`SwapBytes32` 读取）、4 路展开 `Adler32` 与单存储块 `ZlibDecompressPrefix` 快路径、零 `String` 分配松散对象头解析、单次分配 `EncodePktString` + `.rodata` 十六进制查找表 `DecodePktLines`，以及内联 `PackIndex.FindOffset` / `ApplyDelta`。
 
 ## 验证与兼容性
 

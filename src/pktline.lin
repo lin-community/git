@@ -14,17 +14,24 @@ pub enum PktLine {
 
 const PKT_HEX: Slice[U8] = b"0123456789abcdef"
 
+const PKT_HEX_VAL: Slice[I64] = [
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1, -1, 10, 11, 12, 13, 14, 15, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 10,
+	11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+	-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+]
+
+@Inline
+@NoGC
 fun PktHexVal(b: U8) -> I64 {
-	if b >= b'0' && b <= b'9' {
-		return (b - b'0') as I64
-	}
-	if b >= b'a' && b <= b'f' {
-		return (b - b'a') as I64 + 10
-	}
-	if b >= b'A' && b <= b'F' {
-		return (b - b'A') as I64 + 10
-	}
-	-1
+	PKT_HEX_VAL[b as I64]
 }
 
 /// Encodes a `PktLine` into wire bytes.
@@ -51,15 +58,28 @@ pub fun EncodePktLine(pkt: PktLine, limits: GitLimits) -> List[U8] ! GitError {
 
 /// Encodes a UTF-8 string as a `pkt-line` frame.
 pub fun EncodePktString(s: String, limits: GitLimits) -> List[U8] ! GitError {
-	let data = List[U8].WithCapacity(s.Len())
-	data.AppendSlice(s.Bytes())
-	EncodePktLine(.Data(data), limits)
+	let sb = s.Bytes()
+	let slen = sb.Len()
+	if slen > limits.maxPktLineBytes - 4 {
+		return .Err(GitError.New(.LimitExceeded, "pkt-line payload exceeds maxPktLineBytes"))
+	}
+	let total = slen + 4
+	let out = List[U8].WithCapacity(total)
+	out.Push(PKT_HEX[(total >> 12) & 0x0F])
+	out.Push(PKT_HEX[(total >> 8) & 0x0F])
+	out.Push(PKT_HEX[(total >> 4) & 0x0F])
+	out.Push(PKT_HEX[total & 0x0F])
+	if slen > 0 {
+		out.AppendSlice(sb)
+	}
+	.Ok(out)
 }
 
 /// Decodes a sequence of `pkt-line` frames from raw stream bytes.
 pub fun DecodePktLines(raw: Slice[U8], limits: GitLimits) -> List[PktLine] ! GitError {
 	let n = raw.Len()
-	let out: List[PktLine] = []
+	let out = List[PktLine].WithCapacity(if n > 0 { 1 } else { 0 })
+	let lut = PKT_HEX_VAL
 	var pos: I64 = 0
 	for pos < n {
 		if out.Len() >= limits.maxPktLines {
@@ -68,11 +88,11 @@ pub fun DecodePktLines(raw: Slice[U8], limits: GitLimits) -> List[PktLine] ! Git
 		if n - pos < 4 {
 			return .Err(GitError.New(.InvalidProtocol, "truncated pkt-line length header"))
 		}
-		let d0 = PktHexVal(raw[pos])
-		let d1 = PktHexVal(raw[pos + 1])
-		let d2 = PktHexVal(raw[pos + 2])
-		let d3 = PktHexVal(raw[pos + 3])
-		if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+		let d0 = lut[raw[pos] as I64]
+		let d1 = lut[raw[pos + 1] as I64]
+		let d2 = lut[raw[pos + 2] as I64]
+		let d3 = lut[raw[pos + 3] as I64]
+		if (d0 | d1 | d2 | d3) < 0 {
 			return .Err(GitError.New(.InvalidProtocol, "invalid hex digit in pkt-line header"))
 		}
 		let pktLen = (d0 << 12) | (d1 << 8) | (d2 << 4) | d3

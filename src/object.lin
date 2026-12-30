@@ -68,8 +68,18 @@ pub fun DecodeLooseObject(compressed: Slice[U8], expectOid: ?ObjectId, limits: G
 	if sp <= 0 || nul <= sp + 1 {
 		return .Err(GitError.New(.InvalidObject, "malformed loose object header"))
 	}
-	let typeName = String.FromBytes(slice[0..sp])
-	let objType = try ObjectType.FromName(typeName)
+	let objType = if sp == 4 && slice[0] == b'b' && slice[1] == b'l' && slice[2] == b'o' && slice[3] == b'b' {
+		ObjectType.Blob
+	} else if sp == 4 && slice[0] == b't' && slice[1] == b'r' && slice[2] == b'e' && slice[3] == b'e' {
+		ObjectType.Tree
+	} else if sp == 6 && slice[0] == b'c' && slice[1] == b'o' && slice[2] == b'm' &&
+			slice[3] == b'm' && slice[4] == b'i' && slice[5] == b't' {
+		ObjectType.Commit
+	} else if sp == 3 && slice[0] == b't' && slice[1] == b'a' && slice[2] == b'g' {
+		ObjectType.Tag
+	} else {
+		try ObjectType.FromName(String.FromBytes(slice[0..sp]))
+	}
 	var declaredSize: I64 = 0
 	var k = sp + 1
 	for k < nul {
