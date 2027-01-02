@@ -12,7 +12,7 @@ Pure-Lin Git repository engine with zero external package dependencies.
 
 ```toml
 [dependencies]
-"lin-community/git" = "0.1.2"
+"lin-community/git" = "0.1.5"
 ```
 
 ## Features

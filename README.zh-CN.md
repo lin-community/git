@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-"lin-community/git" = "0.1.2"
+"lin-community/git" = "0.1.5"
 ```
 
 ## 核心能力
